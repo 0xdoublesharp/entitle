@@ -4,6 +4,7 @@ packages:
 allowBuilds:
   better-sqlite3: true
 minimumReleaseAgeExclude:
+  - cross-spawn@7.1.2
   - happy-dom@21.0.4
   - '@aws-sdk/checksums@3.1001.5'
   - '@aws-sdk/client-s3@3.1155.0'
@@ -24,3 +25,6 @@ minimumReleaseAgeExclude:
   - '@smithy/core@3.36.1'
   - '@0xdoublesharp/adaptive-cache@0.5.0'
   - '@0xdoublesharp/lru-cache-clustered@2.1.5'
+
+overrides:
+  'cross-spawn@7': 7.1.2
