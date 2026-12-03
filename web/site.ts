@@ -32,6 +32,7 @@ import { formatMinorAmount as money, planPrice } from "./checkout.ts";
 import type { EmailChangeDraft } from "./features.ts";
 import { appHeader, sellerHelpLink } from "./chrome.ts";
 import { applicationHref } from "./navigation.ts";
+import { SellerBundlePanel } from "./seller-bundles.ts";
 import { disclosureLabel, icon, icons } from "./icons.ts";
 
 interface Info {
@@ -157,6 +158,7 @@ const sellerPages = [
   { id: "overview", label: "Overview", icon: icons.grid },
   { id: "onboarding", label: "Getting started", icon: icons.compass },
   { id: "products", label: "Products", icon: icons.box },
+  { id: "bundles", label: "Bundles", icon: icons.box },
   { id: "releases", label: "Releases", icon: icons.upload },
   { id: "licenses", label: "Licenses", icon: icons.ticket },
   { id: "setup", label: "Client setup", icon: icons.code },
@@ -173,7 +175,7 @@ const sellerPages = [
 const sellerPageGroups = [
   {
     label: "Products & sales",
-    pages: ["products", "releases", "licenses", "billing", "commerce"],
+    pages: ["products", "bundles", "releases", "licenses", "billing", "commerce"],
   },
   { label: "Integrations", pages: ["setup", "keys", "webhooks", "sandbox"] },
   {
@@ -238,7 +240,7 @@ const licenseBillingLabel = (license: Overview["licenses"][number]) => {
         paused: "Paused",
       }) as Record<string, string>
     )[license.billing_status] || license.billing_status.replaceAll("_", " ");
-  return label ? label.charAt(0).toUpperCase() + label.slice(1) : "";
+  return label.charAt(0).toUpperCase() + label.slice(1);
 };
 const licenseExpiry = (license: SellerLicense) =>
   license.provenance === "complimentary"
@@ -2476,10 +2478,7 @@ export function mountSellerApp(
                       setupSteps().map((step, index) =>
                         h(
                           "li",
-                          {
-                            key: step.id,
-                            class: step.complete && "setup-overview-done",
-                          },
+                          { key: step.id },
                           [
                             h(
                               "span",
@@ -2487,7 +2486,7 @@ export function mountSellerApp(
                                 class: "setup-overview-step-number",
                                 "aria-hidden": "true",
                               },
-                              step.complete ? icon(icons.check) : String(index + 1),
+                              String(index + 1),
                             ),
                             h("span", step.title),
                           ],
@@ -2512,9 +2511,7 @@ export function mountSellerApp(
                     : btn(
                         setupSteps().every((step) => step.complete)
                           ? "Review setup"
-                          : setupSteps().some((step) => step.complete)
-                            ? "Continue setup"
-                            : "Start setup",
+                          : "Continue setup",
                         openSetup,
                         busy.value,
                         { class: "setup-overview-primary" },
@@ -4486,6 +4483,28 @@ export function mountSellerApp(
                                   activePage.value = "overview";
                                   void run(dashboard);
                                 },
+                              }),
+                            ],
+                          ),
+                        seller.value &&
+                          overview.value &&
+                          activePage.value === "bundles" &&
+                          h(
+                            "div",
+                            {
+                              id: "seller-panel-bundles",
+                              class: "seller-view",
+                              role: "region",
+                              "aria-labelledby": "seller-nav-bundles",
+                            },
+                            [
+                              h(SellerBundlePanel, {
+                                key: selected.value,
+                                api: tenantApi(),
+                                tenantSlug: selected.value,
+                                products: overview.value.products,
+                                prices: prices.value,
+                                onExpired: clearSession,
                               }),
                             ],
                           ),

@@ -93,6 +93,34 @@ link has the form `/t/WORKSPACE?promo=CODE&plan=PLAN_ID&renew=LICENSE_ID`. The
 buyer signs in to renew. Paid checkout requires a positive amount due after the
 discount. Issue a complimentary license for free access.
 
+### Sell a bundle
+
+Open **Products & sales → Bundles**. Create a one-time price in your connected
+Stripe account for the pack, then choose that price on the offer. Each offer
+uses its own Stripe price. You can sell any Entitle product in a bundle,
+including a product that has no standalone paid plan.
+
+1. Add individual products or reusable collections. Excluded products are removed
+   from the eligible pool, even when a collection includes them.
+2. Choose **Every eligible product** to include the whole pool or **Choose a set number** to let the
+   buyer select an exact number of different products. For example, select five
+   games from a library for $12 and cap the Premium group at one game.
+3. Set the installation allowance. Override it for individual products if they
+   need different limits. Each selected product receives its own lifetime license.
+4. Review the offer and publish it. Use its storefront link to take buyers
+   directly to the pack. Archive the offer to remove it from sale.
+
+Group limits apply to the eligible products in each group. A product can
+belong to one constrained group in an offer. Entitle checks that buyers can
+complete the offer before it goes live. A collection edit takes effect across
+offers using it and must leave their rules valid.
+
+Buyers see their selected products in their account after payment. Their
+licenses follow the products' usual download and update workflows. Entitle
+keeps the buyer's reviewed selection and terms while that checkout can settle.
+The offer's Stripe product determines its tax treatment. The pack has a fixed
+price at checkout.
+
 ## Publish a release
 
 1. Build the package and verify its identity and version.

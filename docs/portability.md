@@ -40,6 +40,10 @@ For a standalone export, construct `Portability` with the explicitly verified `s
 
 Transfers preserve complimentary provenance, expiration, allowance, and
 encrypted seller notes. Reconciliation leaves these licenses complimentary.
+Bundle offers, collections, purchases, and their product licenses transfer with
+the workspace. Finish reconciling attempted bundle checkouts before exporting.
+Orders that never reached Stripe close in the exported copy. Buyers can start
+another checkout after the destination goes live.
 Older paid bundles remain importable. Before configuring Stripe, use
 [database and artifact backup and restore](backup.md) for server recovery.
 Customer account data exports remain available without Stripe and exclude

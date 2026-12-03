@@ -154,12 +154,19 @@ const mountBuyer = async (
   query: string,
   licenses: License[],
   allowPromotionCodes = false,
+  bundleOptions?: {
+    offers: unknown[];
+    standaloneProducts?: unknown[];
+    guest?: boolean;
+    checkout?: (body: Record<string, unknown>) => Response | undefined;
+  },
 ) => {
   reset(`/t/store?${query}`);
   const checkouts: unknown[] = [];
   const fetcher: typeof fetch = async (url, init) => {
     switch (String(url).split("/").pop()) {
       case "me":
+        if (bundleOptions?.guest) return Response.json({}, { status: 401 });
         return Response.json({
           customer: { id: "buyer", email: "buyer@example.test" },
           csrfToken: "buyer-csrf",
@@ -167,18 +174,21 @@ const mountBuyer = async (
         });
       case "catalog":
         return Response.json({
-          products,
+          products: bundleOptions?.standaloneProducts ?? products,
           billingAvailable: true,
           allowPromotionCodes,
+          offers: bundleOptions?.offers,
         });
-      case "checkout":
-        checkouts.push(JSON.parse(String(init?.body)));
-        return Response.json({
+      case "checkout": {
+        const body = JSON.parse(String(init?.body));
+        checkouts.push(body);
+        return bundleOptions?.checkout?.(body) ?? Response.json({
           uiMode: "elements",
           clientSecret: "test-secret",
           publishableKey: "test-key",
           returnUrl: dom.location.href,
         });
+      }
       default:
         throw Error(`Unexpected request to ${url}`);
     }
@@ -187,6 +197,318 @@ const mountBuyer = async (
   await flush();
   return checkouts;
 };
+
+const bundleProducts = [
+  { id: "roadrunner", name: "Roadrunner", framework: "generic", siteAllowance: 1 },
+  { id: "starship", name: "Starship", framework: "generic", siteAllowance: 1 },
+  { id: "publisher-plugin", name: "Publisher plugin", framework: "wordpress", siteAllowance: 3 },
+];
+const bundleOffer = {
+  id: "starter-pack",
+  slug: "starter-pack",
+  name: "Starter Pack",
+  description: "Choose a game and a plugin.",
+  revision: "offer-v1",
+  unitAmount: 1200,
+  currency: "usd",
+  mode: "choose",
+  count: 2,
+  products: bundleProducts,
+  groups: [{ name: "Games", min: 1, max: 1, productIds: ["roadrunner", "starship"] }],
+};
+const chooseBundleProduct = async (id: string) => {
+  element<HTMLInputElement>(`input[name="bundle-product"][value="${id}"]`).click();
+  await flush();
+};
+
+test("bundle checkout enforces group limits and retries the same reviewed selection", async () => {
+  let attempts = 0;
+  const checkouts = await mountBuyer("bundle=starter-pack&promo=BF30", [], true, {
+    offers: [bundleOffer],
+    checkout: () => ++attempts === 1 ? Response.json({
+      error: { message: "Retry this payment." },
+    }, { status: 503 }) : undefined,
+  });
+  assert.equal(element<HTMLInputElement>('input[name="bundle"]:checked').value, "starter-pack");
+  assert.match(element("#bundle-offer-heading").textContent!, /Starter Pack/);
+  assert.match(element("#bundle-selection-status").textContent!, /0 of 2 selected/);
+  assert.equal(element<HTMLButtonElement>(".bundle-checkout-form button[type=submit]").disabled, true);
+  await chooseBundleProduct("roadrunner");
+  assert.equal(element<HTMLInputElement>('input[name="bundle-product"][value="starship"]').disabled, true);
+  await chooseBundleProduct("publisher-plugin");
+  assert.match(element("#bundle-selection-status").textContent!, /2 of 2 selected/);
+  assert.equal(element<HTMLButtonElement>(".bundle-checkout-form button[type=submit]").disabled, false);
+  await submit(".bundle-checkout-form");
+  await submit(".bundle-checkout-form");
+  await submit(".bundle-checkout-form");
+  const first = checkouts[0] as { requestId: string };
+  assert.match(first.requestId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(checkouts, Array(2).fill({
+    requestId: first.requestId,
+    revision: "offer-v1",
+    productIds: ["roadrunner", "publisher-plugin"],
+    email: "buyer@example.test",
+    uiMode: "elements",
+  }));
+  assert.match(element(".bundle-checkout-review").textContent!, /Starter Pack.*Roadrunner.*Publisher plugin/s);
+});
+
+test("fixed bundles list every product and a stale revision refreshes the offer", async () => {
+  const fixed = {
+    ...bundleOffer,
+    id: "fixed",
+    slug: "fixed",
+    name: "Complete Collection",
+    mode: "all",
+    count: 3,
+    groups: [],
+  };
+  const options = {
+    offers: [bundleOffer, fixed],
+    standaloneProducts: products,
+    checkout: () => {
+      options.offers = [bundleOffer, { ...fixed, revision: "offer-v2" }];
+      options.standaloneProducts = [];
+      return Response.json({ error: { code: "bundle_offer_changed", message: "The offer has changed." } }, { status: 409 });
+    },
+  };
+  const checkouts = await mountBuyer("bundle=fixed", [], false, options);
+  assert.match(element("#bundle-offer-heading").textContent!, /Complete Collection/);
+  assert.equal(dom.document.querySelector('[name="bundle-product"]'), null);
+  assert.match(element(".bundle-checkout-form").textContent!, /Roadrunner.*Starship.*Publisher plugin/s);
+  const retiredPlanForm = element(".checkout-form");
+  await submit(".bundle-checkout-form");
+  assert.equal(dom.document.querySelector(".checkout-form"), null);
+  retiredPlanForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await flush();
+  assert.equal(checkouts.length, 1);
+  await submit(".bundle-checkout-form");
+  const [first, second] = checkouts as { requestId: string; revision: string; productIds: string[] }[];
+  assert.deepEqual(first?.productIds, bundleProducts.map(({ id }) => id));
+  assert.equal(first?.revision, "offer-v1");
+  assert.equal(second?.revision, "offer-v2");
+  assert.notEqual(first?.requestId, second?.requestId);
+});
+
+test("bundle-only storefronts preserve picks through search and start a new request after expiry", async () => {
+  const catalog = {
+    ...bundleOffer,
+    products: [
+      ...bundleProducts,
+      ...Array.from({ length: 8 }, (_, index) => ({
+        id: `extra-${index}`, name: `Extra ${index}`, framework: "generic", siteAllowance: 1,
+      })),
+    ],
+  };
+  let attempts = 0;
+  const checkouts = await mountBuyer("bundle=starter-pack", [
+    license({ product_id: "publisher-plugin", entitled: true }),
+  ], false, {
+    offers: [catalog],
+    standaloneProducts: [],
+    checkout: () => {
+      const codes = ["bundle_checkout_expired", "bundle_checkout_pending", "bundle_checkout_complete"];
+      return Response.json({ error: { code: codes[attempts++], message: "Check payment status." } }, { status: 409 });
+    },
+  });
+  assert.equal(dom.document.querySelector(".checkout-form"), null);
+  assert.match(element('label:has([value="publisher-plugin"])').textContent!, /Already in your account/);
+  await chooseBundleProduct("publisher-plugin");
+  const search = 'input[aria-label="Search eligible products"]';
+  await input(search, "other");
+  assert.match(element(".bundle-checkout-form").textContent!, /No matches/);
+  assert.match(element("#bundle-selection-status").textContent!, /1 of 2 selected/);
+  await input(search, "starship");
+  await chooseBundleProduct("starship");
+  await submit(".bundle-checkout-form");
+  await submit(".bundle-checkout-form");
+  await submit(".bundle-checkout-form");
+  const [expired, replacement, pending] = checkouts as { requestId: string; productIds: string[] }[];
+  assert.deepEqual(expired?.productIds, ["starship", "publisher-plugin"]);
+  assert.notEqual(expired?.requestId, replacement?.requestId);
+  assert.equal(replacement?.requestId, pending?.requestId);
+});
+
+test("switching bundle offers resets picks and applies the new minimum and purchase email", async () => {
+  const games = {
+    ...bundleOffer,
+    id: "games",
+    slug: "games",
+    description: "",
+    count: 1,
+    groups: [{ name: "Games", min: 1, max: 2, productIds: ["roadrunner", "starship"] }],
+  };
+  const checkouts = await mountBuyer("", [], false, { offers: [bundleOffer, games], guest: true });
+  await chooseBundleProduct("roadrunner");
+  element<HTMLInputElement>('input[name="bundle"][value="games"]').click();
+  await flush();
+  assert.match(element("#bundle-selection-status").textContent!, /0 of 1 selected/);
+  assert.match(element(".bundle-rules").textContent!, /Games.*Pick 1–2/);
+  await chooseBundleProduct("publisher-plugin");
+  assert.equal(element<HTMLButtonElement>(".bundle-checkout-form button[type=submit]").disabled, true);
+  await submit(".bundle-checkout-form");
+  assert.equal(checkouts.length, 0);
+  await chooseBundleProduct("publisher-plugin");
+  await chooseBundleProduct("starship");
+  await input("#bundle-checkout-email", "new-buyer@example.test");
+  await submit(".bundle-checkout-form");
+  assert.equal(checkouts.length, 1);
+  assert.partialDeepStrictEqual(checkouts[0], {
+    email: "new-buyer@example.test",
+    productIds: ["starship"],
+  });
+});
+
+test("seller creates a reusable bundle collection and publishes a priced offer", async () => {
+  reset("/seller");
+  const tenant = { id: "seller-store", slug: "store", name: "Echo games", status: "active" };
+  let collections: unknown[] = [];
+  let offers: unknown[] = [];
+  let published: { id?: string; expectedRevision?: number; rules: { mode: string } } | undefined;
+  app = mountSiteApp("#app", async (url, init) => {
+    const route = String(url).split("/").pop();
+    switch (route) {
+      case "info":
+        return Response.json({ deploymentMode: "standalone", databaseEngines: [] });
+      case "me":
+        return Response.json({
+          user: { id: "seller", email: "seller@example.test" },
+          csrfToken: "seller-csrf",
+          tenants: [tenant],
+        });
+      case "overview":
+        return Response.json({
+          tenant,
+          products: [...products, ...Array.from({ length: 7 }, (_, index) => ({
+            id: `extra-${index}`, name: `Extra ${index}`, plans: [],
+          }))],
+          licenses: [], releases: [],
+          metrics: {
+            licenses: {}, installations: {}, seats: { used: 0, allowance: 0 },
+            releases: {}, storage: { usedBytes: 0, reservedBytes: 0, limitBytes: 1024 },
+            downloads: {}, payments: [],
+          },
+        });
+      case "prices":
+        return Response.json({
+          prices: [{ id: "price_starter_pack", interval: "lifetime", productName: "Starter Pack", nickname: null, unit_amount: 1200, currency: "usd" }],
+        });
+      case "keys":
+        return Response.json({ keys: [] });
+      case "bundle-collections": {
+        const data = JSON.parse(String(init?.body));
+        collections = [{ ...data, id: "col-games", revision: (data.expectedRevision ?? 0) + 1 }];
+        return Response.json({ ok: true });
+      }
+      case "bundle-offers":
+        if (init?.method === "POST") {
+          assert.equal(new Headers(init.headers).get("X-CSRF-Token"), "seller-csrf");
+          published = JSON.parse(String(init.body));
+          offers = [{ ...published, id: "offer-starter", revision: (published?.expectedRevision ?? 0) + 1, unitAmount: 1200, currency: "usd" }];
+        }
+        return Response.json({ offers, collections });
+      default:
+        throw new Error(`Unexpected request to ${url}`);
+    }
+  });
+  await flush();
+  element<HTMLButtonElement>("#seller-nav-bundles").click();
+  await flush();
+  await click("New collection");
+  await click("Cancel");
+  await click("New collection");
+  await input("#bundle-collection-name", "Core products");
+  const collectionSearch = '.bundle-collection-form input[type="search"]';
+  await input(collectionSearch, "no match");
+  assert.match(element(".bundle-collection-form").textContent!, /No matches/);
+  await input(collectionSearch, "product");
+  element<HTMLInputElement>('[name="collection-products"][value="p-other"]').click();
+  await flush();
+  await input(collectionSearch, "publisher");
+  element<HTMLInputElement>('[name="collection-products"][value="p-plugin"]').click();
+  await submit(".bundle-collection-form");
+  assert.deepEqual(collections, [{ name: "Core products", productIds: ["p-other", "p-plugin"], id: "col-games", revision: 1 }]);
+  await click("Edit Core products");
+  await input("#bundle-collection-name", "Starter products");
+  await submit(".bundle-collection-form");
+  assert.deepEqual(collections, [{ name: "Starter products", productIds: ["p-other", "p-plugin"], id: "col-games", expectedRevision: 1, revision: 2 }]);
+  await click("New offer");
+  await click("Cancel");
+  await click("New offer");
+  await input("#bundle-name", "Starter Pack");
+  await input("#bundle-slug", "echo-starter");
+  await input("#bundle-description", "Two products to get started.");
+  await input("#bundle-price", "price_starter_pack");
+  await input("#bundle-pick-count", "2");
+  await input("#bundle-allowance", "2");
+  element<HTMLInputElement>('[name="offer-products"][value="p-plugin"]').click();
+  await flush();
+  element<HTMLInputElement>('[name="offer-products"][value="p-plugin"]').click();
+  await flush();
+  element<HTMLInputElement>('[name="offer-collections"][value="col-games"]').click();
+  await flush();
+  assert.match(element(".bundle-eligibility-preview").textContent!, /2 eligible products.*Other product.*Publisher plugin/s);
+  await click("Save draft");
+  assert.match(element(".bundle-seller-list").textContent!, /Draft/);
+  assert.equal(dom.document.querySelector(".bundle-share-link"), null);
+  await click("Edit Starter Pack");
+  await click("Publish offer");
+  assert.deepEqual(published, {
+    id: "offer-starter", expectedRevision: 1,
+    name: "Starter Pack", slug: "echo-starter", description: "Two products to get started.", status: "published",
+    stripePriceId: "price_starter_pack",
+    rules: {
+      mode: "choose", pickCount: 2, collectionIds: ["col-games"], productIds: [],
+      excludedProductIds: [], siteAllowance: 2, productAllowances: [], groups: [],
+    },
+  });
+  assert.match(element<HTMLAnchorElement>(".bundle-share-link").href, /\/t\/store\?bundle=echo-starter$/);
+  await click("Edit Starter Pack");
+  await input("#bundle-mode", "all", "change");
+  element<HTMLInputElement>('[name="offer-exclusions"][value="p-other"]').click();
+  await flush();
+  await click("Add group");
+  await click("Remove group");
+  await click("Add group");
+  await input("#bundle-group-0-name", "Plugin");
+  await input("#bundle-group-0-min", "1");
+  await input("#bundle-group-0-max", "1");
+  element<HTMLInputElement>('[name="bundle-group-0-products"][value="p-plugin"]').click();
+  await flush();
+  await input("#bundle-allowance-p-plugin", "4");
+  await input("#bundle-allowance-p-plugin", "");
+  await input("#bundle-allowance-p-plugin", "3");
+  const preview = element(".bundle-eligibility-preview").textContent!;
+  assert.match(preview, /1 eligible product.*Publisher plugin.*Plugin · 1 eligible/s);
+  assert.doesNotMatch(preview, /Other product/);
+  await click("Save changes");
+  assert.deepEqual(published, {
+    id: "offer-starter", expectedRevision: 2,
+    name: "Starter Pack", slug: "echo-starter", description: "Two products to get started.", status: "published",
+    stripePriceId: "price_starter_pack",
+    rules: {
+      mode: "all", collectionIds: ["col-games"], productIds: [],
+      excludedProductIds: ["p-other"], siteAllowance: 2,
+      productAllowances: [{ productId: "p-plugin", siteAllowance: 3 }],
+      groups: [{ name: "Plugin", min: 1, max: 1, productIds: ["p-plugin"], collectionIds: [] }],
+    },
+  });
+  await click("Archive");
+  assert.match(element(".bundle-seller-list").textContent!, /Archived/);
+  assert.equal(dom.document.querySelector(".bundle-share-link"), null);
+  await click("Edit Starter Pack");
+  await click("Add group");
+  [...dom.document.querySelectorAll("button")].filter((button) =>
+    button.textContent?.trim() === "Remove group",
+  ).at(-1)?.click();
+  await flush();
+  await input("#bundle-mode", "choose", "change");
+  assert.equal(element<HTMLInputElement>("#bundle-pick-count").value, "2");
+  await click("Save draft");
+  assert.match(element(".bundle-seller-list").textContent!, /Draft/);
+  await click("New offer");
+  assert.equal(dom.document.querySelector('#bundle-prices [value="price_starter_pack"]'), null);
+});
 
 test("a sale link preselects the lifetime plan, fills its code, and renews the eligible license", async () => {
   const checkouts = await mountBuyer(
@@ -270,7 +592,7 @@ test("invalid plan and suspended renewal links fall back, and canceling an upgra
   ]);
 });
 
-const mountPanel = async (page: string, fetcher: typeof fetch) => {
+const mountPanel = async (page: string, fetcher: typeof fetch, onExpired?: () => void) => {
   reset("/app/seller");
   const meta = dom.document.createElement("meta");
   meta.name = "entitle-app-base";
@@ -288,6 +610,7 @@ const mountPanel = async (page: string, fetcher: typeof fetch) => {
         hosted: false,
         products: [],
         confirm: () => {},
+        ...(onExpired ? { onExpired } : {}),
       }),
   });
   app.mount("#app");
@@ -326,6 +649,8 @@ test("commerce saves an explicit disabled promo setting and copies a mounted sal
         promotions: [
           { ...promo, id: "a", code: "BF+30" },
           { ...promo, id: "b", code: "OLD", active: false },
+          { ...promo, id: "c", code: "SAVE-11", percentOff: null, amountOff: 1100, currency: "usd", maxRedemptions: null },
+          { ...promo, id: "d", code: "DETAILS-UNAVAILABLE", percentOff: null },
         ],
       });
     }
@@ -342,10 +667,35 @@ test("commerce saves an explicit disabled promo setting and copies a mounted sal
     /BF\+30 · 30% off.*2 of 10 redeemed/,
   );
   assert.doesNotMatch(dom.document.body.textContent!, /OLD/);
+  assert.match(dom.document.body.textContent!, /SAVE-11 · USD\s*11\.00 off.*2 redeemed/);
+  assert.match(dom.document.body.textContent!, /DETAILS-UNAVAILABLE · Discount/);
   await click("Copy sale link");
   assert.deepEqual(clipboard, [
     "https://entitle.example.test/app/t/store?promo=BF%2B30",
   ]);
+});
+
+test("promotion listings distinguish an outage, an empty account, and expired seller access", async () => {
+  let status = 503;
+  let expired = false;
+  const getCommerce: typeof fetch = async (url) =>
+    String(url).endsWith("/promotions")
+      ? status === 200
+        ? Response.json({ promotions: [], localMode: false })
+        : Response.json({ error: { message: "Promotion listing failed." } }, { status })
+      : Response.json({ settings: { allowPromotionCodes: true } });
+  await mountPanel("commerce", getCommerce);
+  await click("Load promotion codes");
+  assert.match(dom.document.body.textContent!, /Promotion codes are unavailable/);
+  status = 200;
+  await click("Load promotion codes");
+  assert.match(dom.document.body.textContent!, /No active promotion codes/);
+  app?.unmount();
+  status = 401;
+  await mountPanel("commerce", getCommerce, () => { expired = true; });
+  await click("Load promotion codes");
+  assert.equal(expired, true);
+  assert.doesNotMatch(dom.document.body.textContent!, /No active promotion codes/);
 });
 
 test("operations handles unavailable analytics and renders currency and product figures after a retry", async () => {
@@ -460,6 +810,14 @@ test("seller license filters, CSV export, and inline edits use the selected work
       billing_status: "active",
       expires_at: expires,
     },
+    {
+      ...base,
+      id: "l-pending",
+      provenance: "complimentary",
+      billing_status: "",
+      expires_at: null,
+      internal_note: null,
+    },
   ];
   const requests: { url: string; init: RequestInit | undefined }[] = [];
   app = mountSiteApp("#app", async (url, init) => {
@@ -553,6 +911,13 @@ test("seller license filters, CSV export, and inline edits use the selected work
     new Headers(paidEdit?.init?.headers).get("X-CSRF-Token"),
     "seller-csrf",
   );
+  await input("#license-access", "pending", "change");
+  assert.deepEqual(ids(), ["l-pending"]);
+  await click("Edit");
+  assert.equal(element<HTMLInputElement>("#edit-license-note").value, "");
+  assert.equal(element<HTMLInputElement>("#edit-license-expiry").value, "");
+  await click("Cancel edit");
+  assert.equal(dom.document.querySelector("#license-edit"), null);
 
   await input("#license-access", "expiring", "change");
   assert.deepEqual(ids(), ["l-comp"]);
@@ -579,6 +944,10 @@ test("seller license filters, CSV export, and inline edits use the selected work
 
   await click("Edit");
   await input("#edit-license-note", "Support extension");
+  await input("#edit-license-allowance", "2.5");
+  await submit("#license-edit");
+  assert.match(dom.document.body.textContent!, /installation allowance from 1 to 100000/);
+  assert.equal(requests.filter((call) => call.init?.method === "PATCH").length, 1);
   await input("#edit-license-allowance", "7");
   const newExpiration = "2035-05-02T09:30";
   await input("#edit-license-expiry", newExpiration);

@@ -34,6 +34,7 @@ import { up as policySchema } from "../src/migrations/021_auth_capabilities.ts";
 import { up, down } from "../src/migrations/009_accounts.ts";
 import { up as complimentarySchema } from "../src/migrations/014_complimentary_licenses.ts";
 import { up as continuationSchema } from "../src/migrations/016_worker_continuations.ts";
+import { up as bundleSchema } from "../src/migrations/024_bundle_offers.ts";
 
 async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
   await db.migrate.latest({
@@ -53,6 +54,7 @@ async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
     },
   });
   await complimentarySchema(db);
+  await bundleSchema(db);
 }
 
 const closureApproval = {
@@ -810,6 +812,77 @@ test("customer export uses an explicit field allowlist and excludes other buyers
   );
 });
 
+test("customer export includes the buyer's bundle orders and closure waits for payable sessions", async (t) => {
+  const f = await fixture(t);
+  const tenant_id = "primary";
+  const offer = randomUUID();
+  const order = randomUUID();
+  const now = Date.now();
+  await f.db("bundle_offers").insert({
+    tenant_id, id: offer, slug: "pack", name: "Pack", description: "",
+    status: "published", stripe_price_id: "price_pack", unit_amount: 900,
+    currency: "usd", rules: "{}", revision: 1, updated_at: now,
+  });
+  await f.db("bundle_orders").insert({
+    tenant_id, id: order, offer_id: offer, offer_name: "Pack", customer_id: "buyer",
+    request_id: randomUUID(), request_hash: hash("input"), stripe_price_id: "price_pack",
+    stripe_live_mode: 0, stripe_session_id: "cs_pack", stripe_payment_intent_id: "pi_pack",
+    unit_amount: 900, currency: "usd", status: "pending",
+    attempt_started_at: now, attempt_params: "internal attempt details", created_at: now, updated_at: now,
+  });
+  await f.db("products").insert({
+    tenant_id, id: "pack-item", slug: "pack-item", name: "Pack item",
+  });
+  await f.db("bundle_order_items").insert({
+    tenant_id, order_id: order, product_id: "pack-item", site_allowance: 5,
+  });
+  const unopened = randomUUID();
+  const provisioning = randomUUID();
+  for (const id of [unopened, provisioning]) {
+    await f.db("bundle_orders").insert({
+      tenant_id, id, offer_id: offer, offer_name: "Pack", customer_id: "buyer",
+      request_id: randomUUID(), request_hash: hash(id), stripe_price_id: "price_pack",
+      stripe_live_mode: 0, unit_amount: 900, currency: "usd", status: "pending",
+      attempt_started_at: id === provisioning ? now : null, created_at: now, updated_at: now,
+    });
+  }
+  await f.db("invoice_metrics").insert({
+    tenant_id, invoice_id: "pi_pack", currency: "usd", paid_minor: 900, refunded_minor: 0,
+  });
+  const exported = await f.get("/export", "buyer-session", false);
+  assert.equal(exported.statusCode, 200, exported.body);
+  const exportedOrder = exported.json().bundleOrders.find((item: { id: string }) => item.id === order);
+  assert.ok(exportedOrder);
+  assert.deepEqual(exportedOrder.items, [{
+    productId: "pack-item", siteAllowance: 5, licenseId: null,
+  }]);
+  assert.equal(exported.json().invoices[0].invoice_id, "pi_pack");
+  assert.ok(!exported.body.includes("internal attempt details"));
+  assert.deepEqual((await f.get("/export", "stranger-session", false)).json().bundleOrders, []);
+  const { request } = (await f.post("/closure", {}, "buyer-session", false)).json();
+  const approval = await f.customers.approveClosure("buyer", request.id, "operator", closureApproval);
+  assert.ok(approval.blockers.includes("pending_bundle_payment"));
+  const inspection = await f.customers.inspectClosure("buyer", request.id);
+  assert.deepEqual(new Set(inspection.blockerRecords.bundle_orders), new Set([order, provisioning]));
+  const reconciliation = {
+    ...closureApproval, reference: "reviewed bundle refund", stripeCustomerId: null,
+    eventIds: [], workIds: [], auditIds: [], outgoingEventIds: [],
+  };
+  await assert.rejects(
+    f.customers.reconcileClosure("buyer", request.id, "operator", reconciliation),
+    { code: "closure_record_unresolved" },
+  );
+  await f.db("bundle_orders").where({ tenant_id, id: order }).update({ status: "refunded" });
+  await f.db("bundle_orders").where({ tenant_id, id: provisioning }).update({ status: "failed" });
+  await f.customers.reconcileClosure("buyer", request.id, "operator", reconciliation);
+  assert.equal(
+    (await f.customers.approveClosure("buyer", request.id, "operator", closureApproval)).status,
+    "completed",
+  );
+  assert.equal((await f.db("bundle_orders").where({ tenant_id, id: order }).first()).attempt_params, null);
+  assert.equal((await f.db("bundle_orders").where({ tenant_id, id: unopened }).first()).status, "failed");
+});
+
 test("complimentary customer export preserves entitlement and closure scrubs private seller notes without a subscription", async (t) => {
   const f = await fixture(t);
   f.config.stripeSecret = "";
@@ -1379,6 +1452,8 @@ for (const engine of ["POSTGRES", "MYSQL"]) {
         ]);
         assert.equal((await db("account_challenges")).length, 2);
         await migrateAccountsDb(db);
+        await strongSchema(db);
+        await policySchema(db);
         const config = loadConfig({
           APP_SECRET: "11".repeat(32),
           OPERATOR_TOKEN: "x".repeat(32),

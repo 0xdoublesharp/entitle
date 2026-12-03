@@ -1476,7 +1476,7 @@ test("Cancel, sign-out and unmount discard a delayed Stripe loader", async () =>
 });
 test("Cancel or unmount during session creation ignores late Elements and hosted responses", async () => {
   for (const reason of ["cancel", "unmount"])
-    for (const mode of ["elements", "hosted"]) {
+    for (const mode of ["elements", "hosted", "error"]) {
       const p = paymentFixture(),
         pending = deferred<Response>();
       await mount(
@@ -1492,13 +1492,38 @@ test("Cancel or unmount during session creation ignores late Elements and hosted
       pending.resolve(
         mode === "elements"
           ? p.response()
-          : Response.json({ url: "https://checkout.example.test/late" }),
+          : mode === "hosted"
+            ? Response.json({ url: "https://checkout.example.test/late" })
+            : denied("Late provider failure.", 503),
       );
       await flush();
       assert.equal(p.mounted(), 0);
       assert.deepEqual(server.redirects, []);
       assert.equal(dom.document.querySelector(".payment-panel"), null);
+      assert.doesNotMatch(text(), /Late provider failure/);
     }
+});
+
+test("refreshing buyer licenses after a session switch clears stale renewal and purchase details", async () => {
+  await mount((fixture) => {
+    fixture.currentAccount = account([license({ billing_status: "canceled", entitled: false })]);
+    fixture.on("POST", "/checkout", () => denied("Payment unavailable.", 503));
+  }, "?renew=license-one");
+  await flush();
+  assert.match(find("#renewal-notice").textContent!, /Renewing existing license/);
+  server.currentAccount = {
+    ...account([license({ id: "another-license" })]),
+    customer: { id: "customer-2", email: "another@example.test" },
+  };
+  await click("Refresh licenses");
+  assert.equal(dom.document.querySelector("#renewal-notice"), null);
+  assert.equal(find<HTMLInputElement>("#checkout-email").value, "another@example.test");
+  await submit(".checkout-form");
+  assert.deepEqual(server.calls("/checkout")[0]?.body, {
+    planId: "plan-one",
+    email: "another@example.test",
+    uiMode: "elements",
+  });
 });
 
 test("checkout return markers show non-authoritative notices and are removed without losing other URL context", async () => {

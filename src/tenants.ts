@@ -39,6 +39,10 @@ const reservedSlugs = new Set([
 const historyTables = [
   "products",
   "plans",
+  "bundle_collections",
+  "bundle_offers",
+  "bundle_orders",
+  "bundle_order_items",
   "customers",
   "licenses",
   "grants",

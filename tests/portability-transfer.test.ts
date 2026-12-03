@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { createTenant, migrate } from "../src/db.ts";
 import { hash, seal, unseal } from "../src/crypto.ts";
 import { Licenses } from "../src/licensing.ts";
+import { Billing } from "../src/billing.ts";
 import { InMemoryArtifactStore, type ArtifactStore } from "../src/storage.ts";
 import { isolatedDatabase } from "./helpers/database.ts";
 import {
@@ -275,6 +276,123 @@ test("PostgreSQL export uses a repeatable-read snapshot and imports paid grants"
   assert.ok(transactions.some(sql => /repeatable read/i.test(sql)), transactions.join("\n"));
   await importPortability(f.options(exported.directory));
   assert.equal((await f.destination("grants").first()).id, "il_paid");
+});
+
+async function verifyBundleTransfer(f: Awaited<ReturnType<typeof fixture>>) {
+  const tenant_id = f.tenant.id;
+  const collection = randomUUID();
+  const offer = randomUUID();
+  const order = randomUUID();
+  const license = randomUUID();
+  const now = Date.now();
+  await f.db("bundle_collections").insert({
+    tenant_id, id: collection, name: "Store library",
+    product_ids: JSON.stringify([f.product]), revision: 1, updated_at: now,
+  });
+  await f.db("bundle_offers").insert({
+    id: offer, tenant_id, slug: "one-pack", name: "One pack", description: "",
+    status: "published", stripe_price_id: "price_bundle", unit_amount: 2000,
+    currency: "usd", rules: JSON.stringify({
+      mode: "all", productIds: [], collectionIds: [collection],
+      excludedProductIds: [], siteAllowance: 7, productAllowances: [], groups: [],
+    }), revision: 1, updated_at: now,
+  });
+  await f.db("bundle_orders").insert({
+    id: order, tenant_id, offer_id: offer, offer_name: "One pack", customer_id: f.customer,
+    request_id: randomUUID(), request_hash: hash("fixture"), stripe_price_id: "price_bundle",
+    unit_amount: 2000, currency: "usd", stripe_customer_id: "cus_paid",
+    stripe_account_id: "acct_merchant", stripe_live_mode: 0, status: "pending",
+    stripe_session_id: "cs_bundle", stripe_payment_intent_id: "pi_bundle",
+    attempt_started_at: now, lease_until: 0, created_at: now, updated_at: now,
+  });
+  await f.db("bundle_order_items").insert({
+    tenant_id, order_id: order, product_id: f.product, site_allowance: 7,
+  });
+  await assert.rejects(
+    f.portability.createExport(tenant_id, passphrase),
+    { code: "bundle_checkout_pending" },
+  );
+  await f.db("licenses").insert({
+    id: license, tenant_id, customer_id: f.customer, product_id: f.product,
+    site_allowance: 7, paid_through: 253402300799000, billing_status: "lifetime",
+    key_hash: hash("bundle-license-key"),
+  });
+  await f.db("bundle_order_items").where({ tenant_id, order_id: order }).update({ license_id: license });
+  await f.db("bundle_orders").where({ tenant_id, id: order }).update({ status: "fulfilled" });
+  const unattempted = randomUUID();
+  await f.db("bundle_orders").insert({
+    id: unattempted, tenant_id, offer_id: offer, offer_name: "One pack", customer_id: f.customer,
+    request_id: randomUUID(), request_hash: hash("unopened"), stripe_price_id: "price_bundle",
+    unit_amount: 2000, currency: "usd", stripe_customer_id: "cus_paid",
+    stripe_account_id: "acct_merchant", stripe_live_mode: 0, status: "pending",
+    attempt_params: "Internal checkout request", lease_until: 0, created_at: now, updated_at: now,
+  });
+  await f.db("bundle_order_items").insert({
+    tenant_id, order_id: unattempted, product_id: f.product, site_allowance: 7,
+  });
+  const exported = await f.bundle();
+  const result = await importPortability(f.options(exported.directory));
+  assert.deepEqual(result.subscriptionIds, ["one_time:cs_bundle", "sub_paid"]);
+  assert.deepEqual(
+    await f.destination("bundle_order_items").where({ order_id: order }).first(),
+    { tenant_id: "primary", order_id: order, product_id: f.product, site_allowance: 7, license_id: license },
+  );
+  assert.equal((await f.destination("licenses").where({ id: license }).first()).plan_id, null);
+  assert.equal((await f.destination("bundle_orders").where({ id: order }).first()).stripe_account_id, null);
+  assert.equal((await f.destination("bundle_collections").where({ id: collection }).first()).name, "Store library");
+  const closed = await f.destination("bundle_orders").where({ id: unattempted }).first();
+  assert.equal(closed.status, "failed");
+  assert.equal(closed.attempt_params, null);
+  assert.equal((await f.db("bundle_orders").where({ id: unattempted }).first()).status, "pending");
+  const billing = new Billing(
+    f.destination,
+    new Licenses(f.destination, destinationSecret, [], result.tenant),
+    { snapshot: async (subscriptionId) => ({
+      subscriptionId, oneTimePaymentId: "cs_bundle", customerId: "cus_paid",
+      email: "buyer@example.test", billingStatus: "lifetime", suspended: true,
+      fullyRefunded: false,
+      oneTimeSession: {
+        sessionId: "cs_bundle", orderId: order, referenceId: order, customerId: "cus_paid",
+        accountId: null, livemode: false, sessionStatus: "complete", paymentStatus: "paid",
+        intentId: "pi_bundle", priceId: "price_bundle", unitAmount: 2000, currency: "usd",
+        amountTotal: 2000, quantity: 1, failed: false,
+      },
+      grants: [{
+        id: "cs_bundle", invoiceId: "pi_bundle", priceId: "price_bundle",
+        periodStart: now, periodEnd: 253402300799000, paidAt: now, settled: true,
+      }],
+      invoices: [{ invoiceId: "pi_bundle", currency: "usd", paidMinor: 2000, refundedMinor: 0 }],
+    }) },
+  );
+  await billing.reconcile("one_time:cs_bundle");
+  assert.equal((await f.destination("licenses").where({ id: license }).first()).suspended, 1);
+  assert.equal((await f.destination("licenses").where({ id: f.license }).first()).suspended, 0);
+}
+
+test("tenant transfer preserves order-backed lifetime licenses and reconciles bundle payments", async (t) => {
+  await verifyBundleTransfer(await fixture(t));
+});
+
+for (const [engine, url] of [
+  ["PostgreSQL", process.env.TEST_POSTGRES_DATABASE_URL],
+  ["MySQL", process.env.TEST_MYSQL_DATABASE_URL],
+]) {
+  test(`${engine} tenant transfer preserves bundle orders and rights`, { skip: !url }, async (t) => {
+    await verifyBundleTransfer(await fixture(t, url));
+  });
+}
+
+test("tenant transfer reads archives from before bundle tables existed", async (t) => {
+  const f = await fixture(t);
+  const exported = await f.bundle();
+  await rewriteManifest(exported.directory, (manifest) => {
+    const tables = manifest.tables as Record<string, unknown>;
+    for (const name of ["bundle_collections", "bundle_offers", "bundle_orders", "bundle_order_items"])
+      delete tables[name];
+  });
+  const result = await importPortability(f.options(exported.directory));
+  assert.deepEqual(result.subscriptionIds, ["sub_paid"]);
+  assert.deepEqual(await f.destination("bundle_orders").select("id"), []);
 });
 
 test("tenant export imports paid rights and encrypted token/key email into fresh standalone", async (t) => {

@@ -20,6 +20,7 @@ test("tenant metrics include recurring revenue, retention and per-product licens
   await createTenant(db, { id: "foreign", slug: "foreign", name: "Foreign" });
   await db("products").insert([
     { tenant_id, id: "z", slug: "z", name: "Alpha" },
+    { tenant_id, id: "b", slug: "b", name: "Zeta" },
     { tenant_id, id: "a", slug: "a", name: "Zeta" },
     { tenant_id: "foreign", id: "foreign-product", slug: "z", name: "Foreign" },
   ]);
@@ -175,6 +176,16 @@ test("tenant metrics include recurring revenue, retention and per-product licens
       },
       {
         productId: "a",
+        productName: "Zeta",
+        activeLicenses: 0,
+        expiredLicenses: 0,
+        lifetimeLicenses: 0,
+        activeInstallations: 0,
+        seatsUsed: 0,
+        seatAllowance: 0,
+      },
+      {
+        productId: "b",
         productName: "Zeta",
         activeLicenses: 0,
         expiredLicenses: 0,

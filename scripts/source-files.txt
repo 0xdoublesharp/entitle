@@ -49,6 +49,7 @@ docs/superpowers/plans/2026-10-22-coolify-deployment.md
 docs/superpowers/plans/2026-10-23-blue-green-deployments.md
 docs/superpowers/plans/2026-10-23-marketing-app-split.md
 docs/superpowers/plans/2026-11-25-competitor-licensing-parity.md
+docs/superpowers/plans/2026-12-02-software-bundle-offers.md
 docs/superpowers/specs/2026-10-23-blue-green-design.md
 docs/testing.md
 docs/troubleshooting.md
@@ -139,6 +140,9 @@ src/auth-policy.ts
 src/auth-recovery.ts
 src/auth.ts
 src/billing.ts
+src/bundle-offer-api.ts
+src/bundle-offers.ts
+src/bundle-orders.ts
 src/business-events.ts
 src/cli-api.ts
 src/cli-files.ts
@@ -183,6 +187,7 @@ src/migrations/020_strong_reauthentication.ts
 src/migrations/021_auth_capabilities.ts
 src/migrations/022_plan_catalog_fields.ts
 src/migrations/023_licensing_commerce_growth.ts
+src/migrations/024_bundle_offers.ts
 src/oidc-api.ts
 src/oidc-client.ts
 src/oidc-publishing.ts
@@ -242,6 +247,8 @@ tests/backup-integration.test.ts
 tests/billing-capacity.test.ts
 tests/billing-privacy.test.ts
 tests/build.test.ts
+tests/bundle-offers.test.ts
+tests/bundle-payments.test.ts
 tests/business-events-core.test.ts
 tests/business-events-databases.test.ts
 tests/business-events-fixtures.test.ts
@@ -363,6 +370,7 @@ web/api.ts
 web/app-entry.ts
 web/assets.d.ts
 web/auth-recovery.ts
+web/bundle-picker.ts
 web/checkout.ts
 web/chrome.ts
 web/docs.ts
@@ -392,6 +400,7 @@ web/public/social/home.png
 web/public/social/home.svg
 web/public/social/seller.png
 web/public/social/seller.svg
+web/seller-bundles.ts
 web/site.ts
 web/style.css
 web/workspaces.ts

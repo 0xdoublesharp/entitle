@@ -156,8 +156,9 @@ Prefix `/api/v1/tenants/:tenant`:
 
 | Method   | Route                                            | Input / behavior                                                                                                                      |
 | -------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| GET      | /catalog                                         | Tenant name, `allowPromotionCodes`, products, and unarchived plans with `id`, `name`, `site_allowance`, `unit_amount` (minor units), `currency`, and `billing_interval` (`month`, `year`, `lifetime`, or null for older plans) |
+| GET      | /catalog                                         | Tenant name, `allowPromotionCodes`, products, and unarchived plans with `id`, `name`, `site_allowance`, `unit_amount` (minor units), `currency`, and `billing_interval` (`month`, `year`, `lifetime`, or null for older plans). `offers` contains published bundles. |
 | POST     | /checkout                                        | `{planId,email,uiMode?,promotionCode?,renewLicenseId?}`. `uiMode` is `hosted` or `elements`. The server resolves the price and account. Existing customers must sign in. |
+| POST     | /bundle-offers/:id/checkout                      | `{revision,requestId,productIds,email,uiMode?}`. Starts fixed-price checkout for selected bundle products. |
 | POST     | /activate                                        | `{key,installationId,siteUrl?,installationLabel?,product}`; stable installation ID, transactional allowance, retry returns same token |
 | GET      | /activation                                      | Installation bearer token; current entitlement and billing status                                                                     |
 | POST     | /deactivate                                      | Installation bearer token, `{}`                                                                                                       |
@@ -216,6 +217,20 @@ WordPress and Joomla use site activations. Electron, Tauri, Sparkle and JetBrain
 
 Site normalization lowercases hostname, removes scheme/default ports, query/fragment and trailing path slashes; paths and nondefault ports remain distinct. URLs are metadata and never fetched. Changed URLs require deactivation before reactivation. Development suffix exemptions are explicit operator configuration and match exact hosts or dot-separated suffixes.
 
+### Bundle checkout
+
+Each published catalog offer includes `id`, `slug`, `name`, `description`,
+`revision`, `unitAmount` in minor units, `currency`, `mode`, `count`,
+eligible `products`, and resolved `groups`. Groups list `productIds` and
+inclusive `min` and `max` counts. Include the exact distinct product IDs
+being purchased for both `choose` and `all` offers.
+
+Send the displayed offer revision and a buyer-generated UUID for `requestId`.
+Retry an uncertain request with the same ID and inputs. A stale offer requires
+refreshing its rules and reviewing the selection again. A closed checkout
+requires a new request ID. The response follows the ordinary hosted or Elements
+checkout format. After payment, each product receives a separate lifetime license.
+
 ## Tenant seller API
 
 Prefix `/api/v1/tenants/:tenant/seller`. Interactive owners use seller sessions + CSRF. Automation uses scoped, expiring `Authorization: Bearer DE-TK-...`; keys are tenant-bound and returned once. Use the scope listed for each route. Key management, Connect and platform billing require an interactive owner.
@@ -232,6 +247,9 @@ Prefix `/api/v1/tenants/:tenant/seller`. Interactive owners use seller sessions 
 | GET    | /promotions                 | `read`. Active Stripe promotion codes for the workspace. |
 | POST   | /products                   | catalog:write; `{slug,name,framework?,frameworkConfig?,pluginBasename?,plans:[{name,siteAllowance,priceId}]}`; an existing slug updates the name and adds the listed plans, keeping existing ones |
 | POST   | /plans/:id/archive          | catalog:write; `{archived:boolean}`; archived plans leave the catalog and refuse new checkout (`409 plan_archived`); existing licenses are unchanged |
+| GET    | /bundle-offers              | `read`. List offers and collections for the workspace. |
+| POST   | /bundle-offers              | `catalog:write`. Create or revise a bundle offer. |
+| POST   | /bundle-collections         | `catalog:write`. Create or revise an eligible product collection. |
 | POST   | /releases/:product/:version | releases:write; WordPress raw ZIP and base64url JSON `X-Release-Metadata`                                     |
 | POST   | /assets/:product/:version   | releases:write; native raw bytes and base64url JSON `X-Release-Metadata`                                      |
 | POST   | /releases/:id/withdraw      | releases:write; `{}`; retains private artifact                                                                |
@@ -263,6 +281,26 @@ for a lifetime license. Full refunds can revoke access, and disputes can suspend
 it. Catalog setup preserves price-to-product and allowance mappings. Add a new
 Stripe price to change seats. Future paid grants take effect at their paid
 period start, and overlapping grants retain the larger allowance.
+
+### Bundle offers and collections
+
+To save an offer, send `slug`, `name`, `description`, `status` (`draft`,
+`published`, or `archived`), `stripePriceId`, and `rules`. For an update
+send the returned `id` and `expectedRevision`. The response contains `offer`.
+
+`rules` contains:
+
+- `mode` of `choose` with `pickCount`, or `all` for a fixed pack.
+- `productIds`, `collectionIds`, and `excludedProductIds`. The eligible pool
+  combines direct and collection members, then removes excluded product IDs.
+- `siteAllowance` and `productAllowances` entries of `{productId,siteAllowance}`.
+- `groups` entries of `{name,min,max,productIds,collectionIds}`. Effective
+  group memberships may not overlap.
+
+Save a collection with `name` and `productIds`, and pass `id` and
+`expectedRevision` for updates. The response contains `collection`.
+Edits that invalidate a published offer are refused. An offer supports up to
+250 eligible products and 50 selected products per checkout.
 
 ### License management and analytics
 
@@ -448,7 +486,8 @@ accounting/tax advice. Hosted Checkout and Elements use the same server mappings
 Relative to `/api/v1/tenants/:tenant`, authenticated buyers can GET `/notifications`
 and POST `/notifications/:id/dismiss` with `{}`. A foreign notice is never changed;
 the response does not disclose whether it exists. GET `/account/export` returns
-an allowlisted JSON export of the current customer. POST `/account/closure`
+an allowlisted JSON export of the current customer, including bundle orders and
+their selected products. POST `/account/closure`
 records an idempotent closure request; GET returns its status, blockers and
 retention plan. These requests never cancel subscriptions, revoke paid rights,
 or disable installed software. Completion is an operator maintenance procedure

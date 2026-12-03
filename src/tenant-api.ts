@@ -13,6 +13,8 @@ import { stripeConfigured } from "./config.ts";
 import type { StripeBilling } from "./stripe.ts";
 import { Auth, bearer } from "./auth.ts";
 import { AppError, check } from "./errors.ts";
+import { publicBundleOffers } from "./bundle-offers.ts";
+import { bundleCheckoutInput } from "./bundle-orders.ts";
 
 export interface TenantServices {
   reads: ReadCache;
@@ -32,6 +34,26 @@ export const apiLimit = (max: number) => ({
 });
 const bounded = z.string().min(1).max(200),
   empty = z.object({}).strict();
+
+async function checkoutIdentity(auth: Auth, req: FastifyRequest, reply: FastifyReply) {
+  let customerId: string | undefined;
+  if (req.cookies[auth.cookieName]) {
+    try {
+      customerId = (await auth.customer(req, false)).customer.id;
+    } catch (error) {
+      if (!(error instanceof AppError && error.status === 401 && error.code === "login_required"))
+        throw error;
+    }
+  }
+  const guestCustomerId = auth.checkoutCustomer(req);
+  return {
+    customerId,
+    guest: {
+      ...(guestCustomerId ? { guestCustomerId } : {}),
+      issueGuestClaim: (id: string) => auth.issueCheckoutClaim(id, reply),
+    },
+  };
+}
 
 export async function buyerRoutes(
   api: FastifyInstance,
@@ -90,7 +112,7 @@ export async function buyerRoutes(
         }),
       );
     }
-    return { tenant: { slug: tenant.slug, name: tenant.name }, products, billingAvailable: config.localBilling || (stripeConfigured(config) && (config.deploymentMode === "standalone" || tenant.stripe_status === "connected")), allowPromotionCodes: tenant.allow_promotion_codes === 1 };
+    return { tenant: { slug: tenant.slug, name: tenant.name }, products, offers: await publicBundleOffers(db, tenant.id), billingAvailable: config.localBilling || (stripeConfigured(config) && (config.deploymentMode === "standalone" || tenant.stripe_status === "connected")), allowPromotionCodes: tenant.allow_promotion_codes === 1 };
   });
   api.post("/checkout", { config: apiLimit(10) }, async (req, reply) => {
     const { db, tenant, auth, stripe, config } = context(req);
@@ -121,31 +143,24 @@ export async function buyerRoutes(
       "plan_archived",
       "This plan is no longer available for new purchases.",
     );
-    let customerId: string | undefined;
-    if (req.cookies[auth.cookieName]) {
-      try {
-        customerId = (await auth.customer(req, false)).customer.id;
-      } catch (error) {
-        if (!(
-          error instanceof AppError &&
-          error.status === 401 &&
-          error.code === "login_required"
-        ))
-          throw error;
-      }
-    }
-    const guestCustomerId = auth.checkoutCustomer(req);
+    const { customerId, guest } = await checkoutIdentity(auth, req, reply);
     return stripe.checkout(
       plan,
       input.email.toLowerCase(),
       customerId,
       input.uiMode,
-      {
-        ...(guestCustomerId ? { guestCustomerId } : {}),
-        issueGuestClaim: (id) => auth.issueCheckoutClaim(id, reply),
-      },
+      guest,
       { promotionCode: input.promotionCode, renewLicenseId: input.renewLicenseId },
     );
+  });
+  api.post("/bundle-offers/:id/checkout", { config: apiLimit(10) }, async (req, reply) => {
+    const { auth, stripe, config } = context(req);
+    check(stripeConfigured(config), 503, "billing_unavailable", "Stripe billing is not configured.");
+    if (req.headers.origin !== undefined) auth.origin(req);
+    const { id } = z.object({ id: bounded }).parse(req.params);
+    const input = bundleCheckoutInput.parse(req.body);
+    const { customerId, guest } = await checkoutIdentity(auth, req, reply);
+    return stripe.bundleCheckout(id, input, customerId, guest);
   });
   api.post("/activate", { config: apiLimit(20) }, async (req) => {
     const b = z
@@ -343,6 +358,16 @@ export async function buyerRoutes(
           .whereIn("product_id", ownedLicenses().select("product_id"))
       ).map((plan) => [plan.id, plan]),
     );
+    const bundleNames = new Map(
+      (await db("bundle_order_items as item")
+        .join("bundle_orders as orders", function () {
+          this.on("orders.id", "item.order_id").andOn("orders.tenant_id", "item.tenant_id");
+        })
+        .where({ "item.tenant_id": tenant.id, "orders.customer_id": customer.id })
+        .whereIn("item.license_id", ownedLicenses().select("id"))
+        .select<{ license_id: string; offer_name: string }[]>("item.license_id", "orders.offer_name")
+      ).map((item) => [item.license_id, item.offer_name]),
+    );
     const installations = Map.groupBy(
       await db<Installation>("installations")
         .where({ tenant_id: tenant.id })
@@ -398,7 +423,7 @@ export async function buyerRoutes(
         product_name: product.name,
         framework: product.framework,
         frameworkConfig: JSON.parse(product.framework_config),
-        plan_name: plan?.name ?? "Complimentary",
+        plan_name: plan?.name ?? bundleNames.get(l.id) ?? "Complimentary",
         provenance: l.provenance,
         expires_at: l.expires_at == null ? null : Number(l.expires_at),
         site_allowance: l.site_allowance,

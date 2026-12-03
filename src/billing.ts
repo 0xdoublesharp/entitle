@@ -7,8 +7,9 @@ import {
 import { sealPrivacyAttribution } from "./privacy-attribution.ts";
 import { recordBusinessEvent } from "./business-events.ts";
 import { randomUUID } from "node:crypto";
-import type { DB, License, Plan, Customer, Job } from "./db.ts";
+import type { DB, License, Plan, Customer, Job, Tx } from "./db.ts";
 import { lock } from "./db.ts";
+import { reconcileBundlePayment, type CheckoutEvidence } from "./bundle-orders.ts";
 import { hash, random, seal, unseal } from "./crypto.ts";
 import { licenseCanRenew, type Licenses } from "./licensing.ts";
 import { AppError, check } from "./errors.ts";
@@ -30,6 +31,7 @@ export interface PaidGrant {
 export interface BillingSnapshot {
   subscriptionId: string;
   oneTimePaymentId?: string;
+  oneTimeSession?: CheckoutEvidence;
   renewLicenseId?: string | undefined;
   customerId: string;
   email: string;
@@ -63,6 +65,37 @@ export interface BillingPrivacyContext {
 }
 export function reconciliationLockId(tenantId: string, subscriptionId: string) {
   return `reconcile:${hash(JSON.stringify([tenantId, subscriptionId]))}`;
+}
+async function writeInvoiceMetrics(
+  tx: Tx,
+  tenantId: string,
+  invoices: BillingSnapshot["invoices"],
+) {
+  const turn = workerTurn();
+  for (const invoice of invoices ?? []) {
+    turn?.work();
+    check(
+      /^[a-z]{3}$/.test(invoice.currency) &&
+        Number.isSafeInteger(invoice.paidMinor) &&
+        invoice.paidMinor >= 0 &&
+        Number.isSafeInteger(invoice.refundedMinor) &&
+        invoice.refundedMinor >= 0,
+      502,
+      "billing_metrics",
+      "Invalid invoice metrics.",
+    );
+    await tx("invoice_metrics")
+      .insert({
+        tenant_id: tenantId,
+        invoice_id: invoice.invoiceId,
+        currency: invoice.currency,
+        paid_minor: invoice.paidMinor,
+        refunded_minor: invoice.refundedMinor,
+      })
+      .onConflict(["tenant_id", "invoice_id"])
+      .merge(["currency", "paid_minor", "refunded_minor"]);
+    turn?.work();
+  }
 }
 export class Billing {
   db: DB;
@@ -140,6 +173,10 @@ export class Billing {
           )
         )
           return true;
+        if (await reconcileBundlePayment(tx, this.licensing, this.purchasePolicy, s)) {
+          await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
+          return true;
+        }
         const plansQuery = tx<Plan>("plans").where({
           tenant_id: this.licensing.tenant.id,
         });
@@ -201,30 +238,7 @@ export class Billing {
             }
           }
         }
-        for (const invoice of s.invoices ?? []) {
-          turn?.work();
-          check(
-            /^[a-z]{3}$/.test(invoice.currency) &&
-              Number.isSafeInteger(invoice.paidMinor) &&
-              invoice.paidMinor >= 0 &&
-              Number.isSafeInteger(invoice.refundedMinor) &&
-              invoice.refundedMinor >= 0,
-            502,
-            "billing_metrics",
-            "Invalid invoice metrics.",
-          );
-          await tx("invoice_metrics")
-            .insert({
-              tenant_id: this.licensing.tenant.id,
-              invoice_id: invoice.invoiceId,
-              currency: invoice.currency,
-              paid_minor: invoice.paidMinor,
-              refunded_minor: invoice.refundedMinor,
-            })
-            .onConflict(["tenant_id", "invoice_id"])
-            .merge(["currency", "paid_minor", "refunded_minor"]);
-          turn?.work();
-        }
+        await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
         if (superseded) return true;
         let c = await tx<Customer>("customers")
           .where({

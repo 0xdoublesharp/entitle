@@ -31,6 +31,8 @@ Use these tools for catalog, checkout, and license support.
 | Add a monthly, annual, or lifetime plan | `entitle_op_product_save` with the `slug`, `name`, and new `plans`. Use `entitle_prices` to find a price ID with `interval` of `month`, `year`, or `lifetime`. |
 | Archive or restore a plan | `entitle_op_plan_archive` with `{"id":"PLAN_ID","archived":true}` or `false`. Existing licenses are unchanged. |
 | Find promotion codes | `entitle_op_promotions_list` with no arguments and a `read` key. Enable `allowPromotionCodes` with `entitle_op_commerce_settings_update` using an owner session. |
+| Manage bundles | `entitle_op_bundle_offers` lists the seller's offers and collections. Use `entitle_op_bundle_offer_save` and `entitle_op_bundle_collection_save` with a `catalog:write` key. |
+| Start bundle checkout | `entitle_op_bundle_checkout_create` with `offerId`, `revision`, `requestId`, `productIds`, `email`, and optional `uiMode`. Retry an uncertain request with the same request ID and selection. |
 | Start checkout or renew in place | `entitle_op_checkout_create` with `planId`, `email`, and optional `uiMode`, `promotionCode`, and `renewLicenseId`. Promotions require a positive amount due. Supply `ENTITLE_BUYER_SESSION_FILE` to renew or convert an eligible license for the signed-in buyer. |
 | Find licenses | `entitle_op_licenses_list` with optional `productId`, `provenance`, `status`, `expiringWithinDays`, `q`, `limit`, and `after`. Use a `read` key and pass `nextCursor` as `after` for the next page. |
 | Save a filtered license export | `entitle_op_licenses_export` with `output`, optional `format` of `csv` or `json`, and the license filters. Use a `data:export` key and a new private output path on the MCP server. |

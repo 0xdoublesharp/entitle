@@ -28,6 +28,8 @@ import {
 } from "./frameworks.ts";
 import { SellerFeaturePanel } from "./features.ts";
 import { disclosureLabel, icon, icons } from "./icons.ts";
+import { bundleGroupCounts, renderBundlePicker } from "./bundle-picker.ts";
+import type { BundleOffer } from "./bundle-picker.ts";
 import { site } from "../packages/shared/site.ts";
 import {
   CheckoutController,
@@ -45,6 +47,13 @@ import type {
 
 type CatalogPlan = Plan & PlanPricing;
 type CatalogProduct = Omit<Product, "plans"> & { plans: CatalogPlan[] };
+type CheckoutPurchase = {
+  path: string;
+  body: Record<string, unknown>;
+  email: string;
+  terms: string;
+  bundle?: { name: string; products: string[]; attemptKey: string };
+};
 
 function canRenewLicense(license: License) {
   return (
@@ -155,6 +164,14 @@ export function mountCustomerApp(
       const account = ref<Account | null>(null);
       const privacyOpen = ref(false);
       const products = ref<CatalogProduct[]>([]);
+      const offers = ref<BundleOffer[]>([]);
+      const selectedBundle = ref("");
+      const selectedBundleProducts = ref<string[]>([]);
+      const bundleSearch = ref("");
+      const currentBundle = computed(() =>
+        offers.value.find((offer) => offer.id === selectedBundle.value),
+      );
+      const bundleAttempts = new Map<string, string>();
       const billingAvailable = ref(true);
       const allowPromotionCodes = ref(false);
       const loading = ref(true);
@@ -169,8 +186,8 @@ export function mountCustomerApp(
       if (["return", "success", "canceled"].includes(checkoutReturn!)) {
         notice.value =
           checkoutReturn === "canceled"
-            ? "Checkout was canceled. You can choose a plan and try again."
-            : "Payment submitted. Confirmation is pending. After payment is confirmed, check your email for the license key or sign in to view your licenses.";
+            ? "Checkout was canceled. You can try again."
+            : "Payment submitted. Confirmation is pending. After payment is confirmed, check your email for the license keys or sign in to view your licenses.";
         returnUrl.searchParams.delete("checkout");
         window.history.replaceState(
           null,
@@ -179,7 +196,8 @@ export function mountCustomerApp(
         );
       }
 
-      const checkoutOpen = ref(false);
+      const purchaseInReview = ref<CheckoutPurchase | null>(null);
+      const checkoutOpen = computed(() => purchaseInReview.value !== null);
       const checkoutState = ref<CheckoutState>({ ...emptyCheckoutState });
       const payment = new CheckoutController(checkoutLoader, (state) => {
         checkoutState.value = state;
@@ -189,7 +207,7 @@ export function mountCustomerApp(
       let checkoutRevision = 0;
       const closeCheckout = () => {
         checkoutRevision++;
-        checkoutOpen.value = false;
+        purchaseInReview.value = null;
         payment.dispose();
       };
       onUnmounted(closeCheckout);
@@ -207,6 +225,19 @@ export function mountCustomerApp(
       const checkoutEmail = ref("");
       const selectedPlan = ref("");
       const query = new URLSearchParams(window.location.search);
+      const selectBundle = (id: string) => {
+        selectedBundle.value = id;
+        bundleSearch.value = "";
+        selectedBundleProducts.value =
+          currentBundle.value?.mode === "all"
+            ? currentBundle.value.products.map(({ id }) => id)
+            : [];
+      };
+      const selectBundleProduct = (id: string, checked: boolean) => {
+        selectedBundleProducts.value = checked
+          ? [...selectedBundleProducts.value, id]
+          : selectedBundleProducts.value.filter((item) => item !== id);
+      };
       const prefilledPromotionCode = query.get("promo")?.trim() ?? "";
       const promotionCode = ref(prefilledPromotionCode);
       const renewLicenseId = ref("");
@@ -271,11 +302,18 @@ export function mountCustomerApp(
           ) {
             throw new Error("Invalid account response.");
           }
+          if (account.value && account.value.customer.id !== value.customer.id) {
+            bundleAttempts.clear();
+            privacyOpen.value = false;
+            newKey.value = null;
+            closeCheckout();
+          }
           api.csrfToken = value.csrfToken;
           account.value = value;
           checkoutEmail.value = address;
         } catch (failure) {
           if (failure instanceof ApiError && failure.status === 401) {
+            if (account.value) bundleAttempts.clear();
             account.value = null;
             privacyOpen.value = false;
             api.csrfToken = "";
@@ -296,12 +334,23 @@ export function mountCustomerApp(
         try {
           const catalog = await api.get<{
             products: CatalogProduct[];
+            offers?: BundleOffer[];
             billingAvailable?: boolean;
             allowPromotionCodes?: boolean;
           }>("/catalog");
           billingAvailable.value = catalog.billingAvailable !== false;
           allowPromotionCodes.value = catalog.allowPromotionCodes === true;
           products.value = catalog.products;
+          const olderOffer = currentBundle.value;
+          offers.value = catalog.offers ?? [];
+          if (!currentBundle.value) {
+            const linked = offers.value.find(
+              (offer) => offer.slug === query.get("bundle"),
+            );
+            selectBundle(linked?.id ?? offers.value[0]?.id ?? "");
+          } else if (currentBundle.value.revision !== olderOffer?.revision) {
+            selectBundle(currentBundle.value.id);
+          }
           const plans = products.value.flatMap((product) => product.plans);
           if (!plans.some((plan) => plan.id === selectedPlan.value))
             selectedPlan.value =
@@ -332,6 +381,7 @@ export function mountCustomerApp(
             failure instanceof ApiError &&
             failure.status === 401
           ) {
+            bundleAttempts.clear();
             account.value = null;
             privacyOpen.value = false;
             api.csrfToken = "";
@@ -361,6 +411,7 @@ export function mountCustomerApp(
             privacyOpen.value = false;
             api.csrfToken = "";
             checkoutEmail.value = "";
+            bundleAttempts.clear();
             closeCheckout();
             await fetchAccount();
             if (account.value) notice.value = "You are signed in.";
@@ -375,33 +426,37 @@ export function mountCustomerApp(
           api.csrfToken = "";
           newKey.value = null;
           checkoutEmail.value = "";
+          bundleAttempts.clear();
           closeCheckout();
           notice.value = "You are signed out.";
         });
-      const beginCheckout = () =>
+      const beginCheckout = (purchase: CheckoutPurchase) =>
         void run("checkout", async () => {
-          const promo = promotionCode.value.trim();
           const revision = ++checkoutRevision;
           payment.dispose();
-          checkoutOpen.value = true;
+          purchaseInReview.value = purchase;
           checkoutState.value = { ...emptyCheckoutState, phase: "loading" };
           let result: ElementsCheckout | { url: string };
           try {
             result = await api.post<ElementsCheckout | { url: string }>(
-              "/checkout",
-              {
-                planId: selectedPlan.value,
-                email: checkoutEmail.value.trim(),
-                uiMode: "elements",
-                ...(promo ? { promotionCode: promo } : {}),
-                ...(renewingLicense.value
-                  ? { renewLicenseId: renewLicenseId.value }
-                  : {}),
-              },
+              purchase.path,
+              purchase.body,
               false,
             );
           } catch (failure) {
+            if (revision !== checkoutRevision) return;
             closeCheckout();
+            if (purchase.bundle && failure instanceof ApiError) {
+              if (failure.code === "bundle_offer_changed") {
+                await fetchCatalog();
+              } else if (failure.code === "bundle_checkout_expired") {
+                bundleAttempts.delete(purchase.bundle.attemptKey);
+              } else if (
+                failure.code === "bundle_checkout_complete" && account.value
+              ) {
+                await fetchAccount();
+              }
+            }
             throw failure;
           }
           await nextTick();
@@ -413,17 +468,85 @@ export function mountCustomerApp(
             closeCheckout();
             window.location.assign(result.url);
           } else {
+            if (purchase.bundle)
+              document.getElementById("payment-title")?.focus();
             void payment.start(
               result,
               document.getElementById("stripe-payment")!,
-              checkoutEmail.value.trim(),
+              purchase.email,
             );
           }
         });
       const checkout = (event: Event) => {
         event.preventDefault();
         if (loading.value || checkoutOpen.value) return;
-        beginCheckout();
+        const plan = checkoutProducts.value
+          .flatMap((product) => product.plans)
+          .find((item) => item.id === selectedPlan.value);
+        if (!plan) return;
+        const promo = promotionCode.value.trim();
+        const address = checkoutEmail.value.trim();
+        const renewal = planInterval(plan).renewal;
+        beginCheckout({
+          path: "/checkout",
+          email: address,
+          terms:
+            plan.billing_interval === "lifetime"
+              ? renewal
+              : `${renewal} Manage or cancel your subscription from your account billing page.`,
+          body: {
+            planId: plan.id,
+            email: address,
+            uiMode: "elements",
+            ...(promo ? { promotionCode: promo } : {}),
+            ...(renewingLicense.value
+              ? { renewLicenseId: renewLicenseId.value }
+              : {}),
+          },
+        });
+      };
+      const checkoutBundle = (event: Event) => {
+        event.preventDefault();
+        const offer = currentBundle.value;
+        if (!offer || loading.value || checkoutOpen.value || interactionBusy())
+          return;
+        const picked = new Set(selectedBundleProducts.value);
+        const selected = offer.products.filter(({ id }) => picked.has(id));
+        if (
+          selected.length !== offer.count ||
+          bundleGroupCounts(offer, picked).some(
+            (group) => group.selected < group.min || group.selected > group.max,
+          )
+        )
+          return;
+        const address = checkoutEmail.value.trim();
+        const productIds = selected.map(({ id }) => id);
+        const attemptKey = JSON.stringify([
+          account.value?.customer.id,
+          address.toLowerCase(),
+          offer.id,
+          offer.revision,
+          productIds,
+        ]);
+        const requestId = bundleAttempts.get(attemptKey) ?? crypto.randomUUID();
+        bundleAttempts.set(attemptKey, requestId);
+        beginCheckout({
+          path: `/bundle-offers/${encodeURIComponent(offer.id)}/checkout`,
+          email: address,
+          terms: "One payment for lifetime access to the selected products.",
+          bundle: {
+            name: offer.name,
+            products: selected.map(({ name }) => name),
+            attemptKey,
+          },
+          body: {
+            revision: offer.revision,
+            requestId,
+            productIds,
+            email: address,
+            uiMode: "elements",
+          },
+        });
       };
       const portal = () =>
         void run("portal", async () => {
@@ -483,15 +606,8 @@ export function mountCustomerApp(
         void fetchCatalog();
       });
 
-      // Checkout opens only for a selected catalog plan, so the lookup always succeeds.
-      const selectedPlanDetails = () =>
-        products.value
-          .flatMap((product) => product.plans)
-          .find((plan) => plan.id === selectedPlan.value)!;
-      const renderCheckout = () => {
+      const renderCheckout = (purchase: CheckoutPurchase) => {
         const state = checkoutState.value;
-        const plan = selectedPlanDetails();
-        const renewal = planInterval(plan).renewal;
         const finished =
           state.phase === "complete" || state.phase === "pending";
         return h(
@@ -507,7 +623,21 @@ export function mountCustomerApp(
               icon(icons.shield),
               " Secure checkout",
             ]),
-            h("h2", { id: "payment-title" }, "Complete your purchase"),
+            h(
+              "h2",
+              { id: "payment-title", tabindex: -1 },
+              "Complete your purchase",
+            ),
+            purchase.bundle &&
+              h("div", { class: "bundle-checkout-review" }, [
+                h("h3", purchase.bundle.name),
+                h(
+                  "ul",
+                  purchase.bundle.products.map((name, index) =>
+                    h("li", { key: index }, name),
+                  ),
+                ),
+              ]),
             state.amount &&
               h("div", { class: "order-summary" }, [
                 h("span", "Total due today"),
@@ -516,12 +646,7 @@ export function mountCustomerApp(
                   { style: tabularNumbers },
                   `${state.amount} ${state.currency.toUpperCase()}`,
                 ),
-                h(
-                  "p",
-                  plan.billing_interval === "lifetime"
-                    ? renewal
-                    : `${renewal} Manage or cancel your subscription from your account billing page.`,
-                ),
+                h("p", purchase.terms),
               ]),
             state.phase === "loading" &&
               h("p", { role: "status" }, "Loading secure payment form…"),
@@ -542,7 +667,9 @@ export function mountCustomerApp(
                   ]),
                   h(
                     "p",
-                    account.value
+                    purchase.bundle
+                      ? "Check your email for the product license keys after payment is confirmed."
+                      : account.value
                       ? "Your license appears after payment is confirmed. Check your email for the key or refresh your licenses."
                       : "Check your email for the license key after payment is confirmed.",
                   ),
@@ -597,7 +724,7 @@ export function mountCustomerApp(
               state.phase === "error" &&
                 button(
                   "Retry secure checkout",
-                  beginCheckout,
+                  () => beginCheckout(purchase),
                   {},
                   icons.refresh,
                 ),
@@ -1039,6 +1166,7 @@ export function mountCustomerApp(
               ],
             ),
             h("nav", { "aria-label": "Main navigation" }, [
+              offers.value.length > 0 && h("a", { href: "#bundles" }, "Bundles"),
               h("a", { href: "#plans" }, "Plans"),
               account.value
                 ? button(
@@ -1351,6 +1479,35 @@ export function mountCustomerApp(
                         ),
                       ],
                     ),
+            billingAvailable.value &&
+              currentBundle.value &&
+              renderBundlePicker({
+                offers: offers.value,
+                offer: currentBundle.value,
+                selection: selectedBundleProducts.value,
+                ownedProducts: new Set(
+                  account.value?.licenses
+                    .filter((license) => license.entitled)
+                    .map((license) => license.product_id),
+                ),
+                search: bundleSearch.value,
+                checkoutEmail: checkoutEmail.value,
+                disabled:
+                  loading.value ||
+                  catalogLoading.value ||
+                  interactionBusy() ||
+                  checkoutOpen.value,
+                busy: busy.value === "checkout" && !!purchaseInReview.value?.bundle,
+                onOffer: selectBundle,
+                onProduct: selectBundleProduct,
+                onEmail: (address) => {
+                  checkoutEmail.value = address;
+                },
+                onSearch: (value) => {
+                  bundleSearch.value = value;
+                },
+                onCheckout: checkoutBundle,
+              }),
             h(
               "section",
               {
@@ -1578,7 +1735,7 @@ export function mountCustomerApp(
                             ),
               ],
             ),
-            checkoutOpen.value && renderCheckout(),
+            purchaseInReview.value && renderCheckout(purchaseInReview.value),
           ]),
           h("footer", { class: "site-footer" }, [
             h("span", site.name),

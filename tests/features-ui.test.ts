@@ -240,7 +240,7 @@ test("security requests purpose-specific proof and returns recovery codes once",
       : path.endsWith("/verification/consume")
         ? { verification: "grant" }
         : path.endsWith("/recovery-codes")
-          ? { codes: ["save-offline"] }
+          ? { codes: ["save-offline", "second-code"] }
           : { ok: true };
   await mount("security");
   await click("Send verification link");
@@ -248,7 +248,7 @@ test("security requests purpose-specific proof and returns recovery codes once",
   await input("verification-token", "mail-token");
   await submit("recovery-codes");
   assert.deepEqual(calls.at(-1)?.body, { verification: "grant" });
-  assert.match(dom.document.body.textContent!, /save-offline/);
+  assert.equal(element(".key-notice pre").textContent, "save-offline\nsecond-code");
   await click("I saved these secrets");
   assert.doesNotMatch(dom.document.body.textContent!, /save-offline/);
 });

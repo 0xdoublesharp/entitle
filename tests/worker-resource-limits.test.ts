@@ -1,6 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import Stripe from "stripe";
 import { createTenant, migrate } from "../src/db.ts";
 import { loadConfig } from "../src/config.ts";
 import { PlatformBilling } from "../src/platform-billing.ts";
@@ -9,12 +10,12 @@ import { seal } from "../src/crypto.ts";
 import { Billing, type BillingSnapshot } from "../src/billing.ts";
 import { Licenses } from "../src/licensing.ts";
 import { primaryTenant } from "./helpers/tenant.ts";
-import { runQueue, WorkerResourceLimit } from "../src/queue.ts";
-import { withWorkerTurn, workerTurn, workerContinuationScope } from "../src/worker-continuation.ts";
+import { DeferredJob, runQueue, WorkerResourceLimit } from "../src/queue.ts";
+import { WorkerTurn, stripeWorkerHttpClient, withWorkerTurn, workerTurn, workerContinuationScope } from "../src/worker-continuation.ts";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, databaseUrl?: string) {
   const directory = await mkdtemp("/Volumes/Scratch/entitle/tmp/worker-resource-");
-  const database = await isolatedDatabase(`sqlite:${directory}/db`);
+  const database = await isolatedDatabase(`sqlite:${directory}/db`, databaseUrl);
   const db = database.db, secret = "63".repeat(32);
   t.after(async () => { await database.close(); await rm(directory, { recursive: true, force: true }); });
   await migrate(db);
@@ -28,6 +29,173 @@ const snapshot = (): BillingSnapshot => ({ subscriptionId: "sub_limits", custome
   grants: [0, 1, 2].map((i) => ({ id: `grant_${i}`, invoiceId: `invoice_${i}`, priceId: "price_limits",
     periodStart: 1000, periodEnd: Date.now() + 86400000, paidAt: 2000, settled: true })),
   invoices: [0, 1].map((i) => ({ invoiceId: `invoice_${i}`, currency: "usd", paidMinor: 100, refundedMinor: 0 })) });
+
+test("the worker refuses invalid budgets and external reads once a write begins", async (t) => {
+  const f = await fixture(t);
+  const opts = { db: f.db, secret: f.secret, job: await f.job(), table: "work" as const };
+  for (const invalid of [{ budgetMs: 0 }, { budgetMs: 60001 }, { maxRequests: 0 }, { maxRequests: 101 }])
+    assert.throws(() => new WorkerTurn({ ...opts, ...invalid }), /Invalid provider worker budget/);
+  const turn = new WorkerTurn(opts);
+  t.after(() => turn.close());
+  turn.beginApply();
+  await assert.rejects(turn.read(async () => assert.fail("provider IO during apply")), DeferredJob);
+  assert.throws(() => turn.work(-1), /Invalid worker apply cost/);
+  assert.throws(() => turn.work(0.5), /Invalid worker apply cost/);
+});
+
+test("the Stripe HTTP adapter works outside a worker or caller deadline", async (t) => {
+  let request: typeof fetch | undefined;
+  t.mock.method(Stripe, "createFetchHttpClient", (callback: typeof fetch) => { request = callback; });
+  const send = t.mock.method(globalThis, "fetch", async () => new Response("ok"));
+  stripeWorkerHttpClient();
+  assert.ok(request);
+  assert.equal(await (await request("http://example.test")).text(), "ok");
+  assert.deepEqual(send.mock.calls[0]!.arguments, ["http://example.test", {}]);
+});
+
+test("a slow provider read receives the worker's own deadline cancellation", async (t) => {
+  const f = await fixture(t);
+  const turn = new WorkerTurn({
+    db: f.db, secret: f.secret, job: await f.job(), table: "work", budgetMs: 50,
+  });
+  t.after(() => turn.close());
+  await assert.rejects(turn.read(() => new Promise<void>((resolve, reject) => {
+    const deadline = setTimeout(() => reject(Error("worker did not cancel the provider signal")), 2000);
+    turn.signal.addEventListener("abort", () => {
+      clearTimeout(deadline);
+      resolve();
+    }, { once: true });
+  })), DeferredJob);
+  assert.ok(turn.signal.aborted);
+});
+
+test("invalid or oversized staged evidence rolls back without disturbing an existing fact", async (t) => {
+  const f = await fixture(t);
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary", maxFacts: 2, maxBytes: 256,
+  }, async () => {
+    const turn = workerTurn()!;
+    await turn.stage("scan", "grant", "a", "previous");
+    await assert.rejects(turn.stage("scan", "grant", "", "invalid"), /Invalid worker fact/);
+    await assert.rejects(turn.state("not a key", null), /Invalid worker state slot/);
+    await assert.rejects(turn.stage("scan", "grant", "b", "x".repeat(65537)), { budget: "maxBytes" });
+    await assert.rejects(turn.stage("scan", "grant", "b", "x".repeat(256)), { budget: "maxBytes" });
+    await assert.rejects(turn.save("scan", "x".repeat(512 * 1024)), { budget: "maxBytes" });
+    await assert.rejects(turn.save("scan", { page: 2 }, ["a", "b", "c"].map((id) => ({
+      kind: "grant", id, value: id,
+    }))), { budget: "maxFacts" });
+    assert.deepEqual(await turn.facts("scan", "grant"), ["previous"]);
+    assert.equal(await turn.state("scan", "initial"), "initial");
+  }), 1, "primary", { maxFacts: 2, maxBytes: 256 });
+  assert.equal((await f.job()).state, "sent");
+});
+
+test("shutdown aborts the active read before it can stage evidence", async (t) => {
+  const f = await fixture(t), stopping = new AbortController();
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary",
+  }, async () => {
+    const turn = workerTurn()!;
+    stopping.abort();
+    await assert.rejects(turn.stage("scan", "grant", "a", "late"), DeferredJob);
+    throw new DeferredJob(Date.now() + 1000);
+  }), 1, "primary", { signal: stopping.signal });
+  assert.equal((await f.job()).state, "pending");
+  assert.deepEqual(await f.db("worker_continuation_facts"), []);
+});
+
+test("row and fact scans reject changed evidence between sizing and payload queries", async (t) => {
+  const f = await fixture(t);
+  await f.db("products").insert(["first", "second"].map((id) => ({
+    tenant_id: "primary", id, slug: id, name: id,
+  })));
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary",
+  }, async () => {
+    const turn = workerTurn()!;
+    await turn.stage("race", "grant", "first", 1);
+    await turn.stage("race", "grant", "second", 2);
+    // Model the first read observing one fewer row than the following read.
+    const staleSize = (rows: unknown, query: { sql: string }) => {
+      if (Array.isArray(rows) && (query.sql.includes("1 as worker_record") ||
+          (query.sql.includes("octet_length") && query.sql.includes("`kind`"))))
+        rows.pop();
+    };
+    f.db.on("query-response", staleSize);
+    try {
+      await assert.rejects(turn.rows(f.db("products").where({ tenant_id: "primary" })), { budget: "maxApplyRecords" });
+      await assert.rejects(turn.facts("race", "grant"), { budget: "maxApplyRecords" });
+    } finally {
+      f.db.removeListener("query-response", staleSize);
+    }
+    assert.deepEqual(await turn.facts("race", "grant"), [1, 2]);
+  }), 1, "primary", {});
+  assert.equal((await f.job()).state, "sent");
+});
+
+test("a database timeout leaves complete evidence on hold for operator recovery", async (t) => {
+  const f = await fixture(t);
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary",
+  }, async () => {
+    const turn = workerTurn()!;
+    await turn.save("scan", { phase: "ready" }, [], true);
+    turn.beginApply();
+    const timeout = (_rows: unknown, query: { sql: string }) => {
+      if (query.sql.includes("1 as worker_record"))
+        throw Object.assign(Error("driver query deadline"), { name: "KnexTimeoutError" });
+    };
+    f.db.on("query-response", timeout);
+    try {
+      await turn.rows(f.db("products"));
+    } finally {
+      f.db.removeListener("query-response", timeout);
+    }
+  }), 1, "primary", {});
+  assert.equal((await f.job()).last_error, "resource_limit");
+  assert.ok(await f.db("worker_continuations").first("payload"));
+});
+
+test("an error raised after the local apply deadline holds evidence", async (t) => {
+  const f = await fixture(t);
+  let clock = 1000;
+  t.mock.method(performance, "now", () => clock);
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary", applyMs: 50,
+  }, async () => {
+    const turn = workerTurn()!;
+    await turn.save("scan", { phase: "ready" }, [], true);
+    turn.beginApply();
+    clock += 100;
+    throw Error("write interrupted during apply");
+  }), 1, "primary", { applyMs: 50 });
+  assert.equal((await f.job()).last_error, "resource_limit");
+  assert.ok(await f.db("worker_continuations").first("payload"));
+});
+
+test("PostgreSQL applies a transaction-local SQL deadline and retains evidence on timeout", {
+  skip: !process.env.TEST_POSTGRES_DATABASE_URL,
+}, async (t) => {
+  const f = await fixture(t, process.env.TEST_POSTGRES_DATABASE_URL);
+  await runQueue(f.db, "work", (job) => withWorkerTurn({
+    db: f.db, secret: f.secret, job, table: "work", tenantId: "primary", applyMs: 500,
+  }, async () => {
+    const turn = workerTurn()!;
+    await turn.save("scan", { phase: "read" }, [], true);
+    turn.beginApply();
+    await f.db.transaction(async (tx) => {
+      await turn.prepareTransaction(tx);
+      const timeout = (await tx.raw("show statement_timeout")).rows[0].statement_timeout;
+      assert.match(timeout, /^\d+ms$/);
+      assert.ok(Number.parseInt(timeout) <= 500);
+      await tx.raw("set local statement_timeout = '25ms'");
+      await tx.raw("select pg_sleep(1)");
+    });
+  }), 1, "primary", { applyMs: 500 });
+  assert.equal((await f.job()).last_error, "resource_limit");
+  assert.ok(await f.db("worker_continuations").first("payload"));
+  assert.equal((await f.db.raw("show statement_timeout")).rows[0].statement_timeout, "0");
+});
 async function merchant(t: TestContext) {
   const f = await fixture(t);
   await f.db("products").insert({ tenant_id: "primary", id: "product", slug: "product", name: "Product" });

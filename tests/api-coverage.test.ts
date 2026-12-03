@@ -1168,6 +1168,39 @@ test("concurrent operator setup is idempotent and rejects cross-product price ra
   );
 });
 
+test("buyer account labels a bundle-issued license using the purchased offer name", async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  const { product } = await seed(f);
+  const tenant_id = "primary";
+  const now = Date.now();
+  await f.db("bundle_offers").insert({
+    tenant_id, id: "pack", slug: "pack", name: "Current pack name", description: "",
+    status: "published", stripe_price_id: "price_pack", unit_amount: 900,
+    currency: "usd", rules: "{}", revision: 2, updated_at: now,
+  });
+  await f.db("bundle_orders").insert({
+    tenant_id, id: "buyer-order", offer_id: "pack", offer_name: "Original pack name", customer_id: "alice",
+    request_id: "buyer-order", request_hash: hash("order"), stripe_price_id: "price_pack",
+    stripe_live_mode: 0, unit_amount: 900, currency: "usd", status: "fulfilled",
+    created_at: now, updated_at: now,
+  });
+  await f.db("licenses").insert({
+    tenant_id, id: "bundle-license", customer_id: "alice", product_id: product.id,
+    site_allowance: 4, paid_through: 253402300799000, billing_status: "lifetime",
+    key_hash: hash("bundle-key"),
+  });
+  await f.db("bundle_order_items").insert({
+    tenant_id, order_id: "buyer-order", product_id: product.id, site_allowance: 4,
+    license_id: "bundle-license",
+  });
+  const response = await f.app.inject({ url: "/api/v1/tenants/primary/me", headers: await session(f) });
+  assert.equal(response.statusCode, 200, response.body);
+  const licenses = response.json().licenses;
+  assert.equal(licenses.find((row: { id: string }) => row.id === "bundle-license").plan_name, "Original pack name");
+  assert.equal(licenses.find((row: { id: string }) => row.id === "license-alice").plan_name, "One site");
+});
+
 test("public liveness and catalog expose current product plans without private Stripe or license fields", async (t) => {
   const f = await fixture();
   t.after(f.close);
@@ -1180,6 +1213,7 @@ test("public liveness and catalog expose current product plans without private S
   assert.deepEqual(emptyCatalog.json(), {
     tenant: { slug: "primary", name: "Primary" },
     products: [],
+    offers: [],
     billingAvailable: true,
     allowPromotionCodes: false,
   });

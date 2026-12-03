@@ -931,6 +931,7 @@ test("public catalog requires an explicit tenant namespace and platform info exp
   assert.deepEqual(scoped.json(), {
     tenant: { slug: "primary", name: "Primary" },
     products: [],
+    offers: [],
     billingAvailable: true,
     allowPromotionCodes: false,
   });

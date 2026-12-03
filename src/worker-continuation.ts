@@ -373,15 +373,17 @@ export class WorkerTurn {
 
 export async function withWorkerTurn<T>(options: TurnOptions, work: () => Promise<T>): Promise<T> {
   const turn = new WorkerTurn(options);
+  let result: T;
   try {
-    return await currentTurn.run(turn, async () => {
-      const result = await work();
+    result = await currentTurn.run(turn, async () => {
+      const value = await work();
       await turn.complete();
-      return result;
+      return value;
     });
   } catch (error) {
     const failure = turn.failure(error);
     if (!(failure instanceof WorkerResourceLimit)) await turn.discardCompletedEvidence();
     throw failure;
   } finally { turn.close(); }
+  return result;
 }

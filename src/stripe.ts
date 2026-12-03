@@ -7,13 +7,14 @@ import type {
   BillingSource,
   PaidGrant,
 } from "./billing.ts";
-import type { DB, License, Plan, Tenant } from "./db.ts";
+import type { Customer, DB, License, Plan, Tenant, Tx } from "./db.ts";
 import { lock } from "./db.ts";
 import type { Config } from "./config.ts";
 import { check } from "./errors.ts";
 import { stripeWorkerHttpClient, workerTurn } from "./worker-continuation.ts";
 import { oneTimeSnapshot, workerSnapshot, workerResolveSubscription } from "./stripe-worker.ts";
 import { licenseCanRenew } from "./licensing.ts";
+import { openBundleCheckout, bundleSessionIds, type BundleCheckoutInput } from "./bundle-orders.ts";
 const id = (value: string | { id: string } | null | undefined) =>
   typeof value === "string" ? value : value?.id;
 export function isSupportedRecurringPrice(
@@ -434,8 +435,8 @@ export class StripeBilling implements BillingSource {
     }
   }
   private async checkoutTax(
-    plan: Plan,
     tenant: Tenant,
+    productId?: string,
   ): Promise<Partial<Stripe.Checkout.SessionCreateParams>> {
     const flags = [
       tenant.automatic_tax,
@@ -449,9 +450,8 @@ export class StripeBilling implements BillingSource {
       "Tax collection settings are invalid.",
     );
     const [automatic, taxId, address] = flags;
-    const product = await this.db("products")
-      .where({ tenant_id: this.tenant.id, id: plan.product_id })
-      .first();
+    const product = productId === undefined ? undefined : await this.db("products")
+      .where({ tenant_id: this.tenant.id, id: productId }).first();
     if (product?.tax_code != null) {
       check(
         /^txcd_[0-9]{8}$/.test(product.tax_code),
@@ -475,14 +475,7 @@ export class StripeBilling implements BillingSource {
         : {}),
     };
   }
-  async checkout(
-    plan: Plan,
-    email: string,
-    authenticatedCustomerId?: string,
-    uiMode: "hosted" | "elements" = "hosted",
-    guest: GuestCheckout = {},
-    { promotionCode, renewLicenseId }: { promotionCode?: string | undefined; renewLicenseId?: string | undefined } = {},
-  ) {
+  private checkoutAvailable() {
     check(
       !this.config.localBilling,
       503,
@@ -497,12 +490,8 @@ export class StripeBilling implements BillingSource {
       "stripe_not_connected",
       "Reconnect an enabled Stripe account before starting commerce.",
     );
-    check(
-      plan.tenant_id === this.tenant.id,
-      403,
-      "tenant_denied",
-      "Plan belongs to another tenant.",
-    );
+  }
+  private checkoutModeAvailable(uiMode: "hosted" | "elements") {
     if (uiMode === "elements")
       check(
         this.config.stripePublishableKey,
@@ -510,6 +499,104 @@ export class StripeBilling implements BillingSource {
         "stripe_elements_unconfigured",
         "Stripe Elements checkout is not configured.",
       );
+  }
+  async checkoutBuyer(
+    tx: Tx,
+    email: string,
+    authenticatedCustomerId: string | undefined,
+    guest: GuestCheckout,
+    { mustExist = false, allowGuestRetry = false } = {},
+  ): Promise<{ customer: Customer; created: boolean }> {
+    const customer = await tx<Customer>("customers")
+      .where({ tenant_id: this.tenant.id, email })
+      .first();
+    if (customer) {
+      const ownsGuest =
+        !authenticatedCustomerId &&
+        guest.guestCustomerId === customer.id &&
+        (allowGuestRetry || !(await tx("licenses")
+          .where({ tenant_id: this.tenant.id, customer_id: customer.id }).first()));
+      check(
+        authenticatedCustomerId === customer.id || ownsGuest,
+        authenticatedCustomerId ? 409 : 401,
+        authenticatedCustomerId ? "checkout_identity_conflict" : "login_required",
+        "Sign in with this email address before purchasing another license.",
+      );
+      return { customer, created: false };
+    }
+    check(!mustExist, 409, "checkout_identity_conflict", "Use the email address on your signed-in account.");
+    const created: Customer = {
+      tenant_id: this.tenant.id,
+      id: randomUUID(),
+      email,
+      stripe_id: null,
+    };
+    await tx("customers").insert(created);
+    return { customer: created, created: true };
+  }
+  async checkoutStripeCustomer(
+    customer: Customer,
+    verify?: (tx: Tx) => Promise<unknown>,
+  ): Promise<string> {
+    if (customer.stripe_id) return customer.stripe_id;
+    const external = await this.stripe.customers.create(
+      { email: customer.email },
+      {
+        ...this.options(),
+        idempotencyKey: `double-entitle-customer-${this.tenant.id}-${customer.id}`,
+      },
+    );
+    await this.db.transaction(async (tx) => {
+      await lock(tx, "billing", this.tenant.id);
+      await verify?.(tx);
+      const mapped = await tx("customers")
+        .where({ tenant_id: this.tenant.id, id: customer.id, email: customer.email })
+        .andWhere((q) => q.whereNull("stripe_id").orWhere("stripe_id", external.id))
+        .update({ stripe_id: external.id });
+      check(mapped, 409, "billing_customer_conflict", "Billing customer mapping changed. Retry after signing in.");
+    });
+    return external.id;
+  }
+  private checkoutReturnUrl(result: "return" | "success" | "canceled") {
+    return appUrl(this.config, `/t/${this.tenant.slug}?checkout=${result}`);
+  }
+  private checkoutPresentation(uiMode: "hosted" | "elements"): Partial<Stripe.Checkout.SessionCreateParams> {
+    return uiMode === "elements"
+      ? { ui_mode: "elements", return_url: this.checkoutReturnUrl("return") }
+      : { success_url: this.checkoutReturnUrl("success"), cancel_url: this.checkoutReturnUrl("canceled") };
+  }
+  async bundleCheckout(
+    offerId: string,
+    input: BundleCheckoutInput,
+    authenticatedCustomerId?: string,
+    guest: GuestCheckout = {},
+  ) {
+    this.checkoutAvailable();
+    this.checkoutModeAvailable(input.uiMode);
+    const session = await openBundleCheckout(
+      this,
+      offerId,
+      input,
+      authenticatedCustomerId,
+      guest,
+      async (tenant) => ({
+        ...await this.checkoutTax(tenant),
+        ...this.checkoutPresentation(input.uiMode),
+      }),
+    );
+    return this.checkoutResponse(session, input.uiMode, session.return_url ?? undefined);
+  }
+  async checkout(
+    plan: Plan,
+    email: string,
+    authenticatedCustomerId?: string,
+    uiMode: "hosted" | "elements" = "hosted",
+    guest: GuestCheckout = {},
+    { promotionCode, renewLicenseId }: { promotionCode?: string | undefined; renewLicenseId?: string | undefined } = {},
+  ) {
+    this.checkoutAvailable();
+    check(plan.tenant_id === this.tenant.id, 403, "tenant_denied", "Plan belongs to another tenant.");
+    this.checkoutModeAvailable(uiMode);
     if (renewLicenseId)
       check(authenticatedCustomerId, 401, "login_required", "Sign in before renewing a license.");
     // Commit the local identity before HTTP so retries retain the same provider
@@ -524,36 +611,7 @@ export class StripeBilling implements BillingSource {
         check(license.product_id === plan.product_id, 409, "renewal_product_mismatch", "Choose a plan for the same product.");
         check(licenseCanRenew(license, Date.now()), 409, "renewal_not_allowed", "This license is not eligible for renewal.");
       }
-      let c = await tx("customers")
-        .where({ tenant_id: this.tenant.id, email })
-        .first();
-      const created = !c;
-      if (c) {
-        const ownsGuest =
-          !authenticatedCustomerId &&
-          guest.guestCustomerId === c.id &&
-          !(await tx("licenses")
-            .where({ tenant_id: this.tenant.id, customer_id: c.id })
-            .first());
-        check(
-          authenticatedCustomerId === c.id || ownsGuest,
-          authenticatedCustomerId ? 409 : 401,
-          authenticatedCustomerId
-            ? "checkout_identity_conflict"
-            : "login_required",
-          "Sign in with this email address before purchasing another license.",
-        );
-      } else {
-        check(!renewLicenseId, 409, "checkout_identity_conflict", "Use the email address on your signed-in account.");
-        c = {
-          tenant_id: this.tenant.id,
-          id: randomUUID(),
-          email,
-          stripe_id: null,
-        };
-        await tx("customers").insert(c);
-      }
-      return { customer: c, created };
+      return this.checkoutBuyer(tx, email, authenticatedCustomerId, guest, { mustExist: !!renewLicenseId });
     });
     if (created) guest.issueGuestClaim?.(customer.id);
     const price = await this.stripe.prices.retrieve(
@@ -569,7 +627,7 @@ export class StripeBilling implements BillingSource {
     );
     const tenant = await this.db<Tenant>("tenants").where({ id: this.tenant.id }).first();
     check(tenant, 404, "tenant_not_found", "Tenant was not found.");
-    const tax = await this.checkoutTax(plan, tenant);
+    const tax = await this.checkoutTax(tenant, plan.product_id);
     const allowPromoCodes = tenant.allow_promotion_codes === 1;
     let promotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
       { allow_promotion_codes: allowPromoCodes };
@@ -590,32 +648,7 @@ export class StripeBilling implements BillingSource {
       );
       promotion = { discounts: [{ promotion_code: promo.id }] };
     }
-    let stripeId = customer.stripe_id;
-    if (!stripeId) {
-      const external = await this.stripe.customers.create(
-        { email },
-        {
-          ...this.options(),
-          idempotencyKey: `double-entitle-customer-${this.tenant.id}-${customer.id}`,
-        },
-      );
-      await this.db.transaction(async (tx) => {
-        await lock(tx, "billing", this.tenant.id);
-        const mapped = await tx("customers")
-          .where({ tenant_id: this.tenant.id, id: customer.id })
-          .andWhere((q) =>
-            q.whereNull("stripe_id").orWhere("stripe_id", external.id),
-          )
-          .update({ stripe_id: external.id });
-        check(
-          mapped,
-          409,
-          "billing_customer_conflict",
-          "Billing customer mapping changed. Retry after signing in.",
-        );
-      });
-      stripeId = external.id;
-    }
+    const stripeId = await this.checkoutStripeCustomer(customer);
     if (!authenticatedCustomerId)
       await this.db.transaction(async (tx) => {
         await lock(tx, "billing", this.tenant.id);
@@ -660,27 +693,17 @@ export class StripeBilling implements BillingSource {
         ...promotion,
         line_items: [{ price: plan.stripe_price_id, quantity: 1 }],
         customer: stripeId,
-        ...(uiMode === "elements"
-          ? {
-              ui_mode: "elements",
-              return_url: appUrl(
-                this.config,
-                `/t/${this.tenant.slug}?checkout=return`,
-              ),
-            }
-          : {
-              success_url: appUrl(
-                this.config,
-                `/t/${this.tenant.slug}?checkout=success`,
-              ),
-              cancel_url: appUrl(
-                this.config,
-                `/t/${this.tenant.slug}?checkout=canceled`,
-              ),
-            }),
+        ...this.checkoutPresentation(uiMode),
       },
       this.options(),
     );
+    return this.checkoutResponse(session, uiMode);
+  }
+  private checkoutResponse(
+    session: Stripe.Checkout.Session,
+    uiMode: "hosted" | "elements",
+    returnUrl = this.checkoutReturnUrl("return"),
+  ) {
     if (uiMode === "elements") {
       check(
         session.client_secret,
@@ -695,10 +718,7 @@ export class StripeBilling implements BillingSource {
         ...(this.config.deploymentMode === "hosted"
           ? { stripeAccount: this.tenant.stripe_account_id! }
           : {}),
-        returnUrl: appUrl(
-          this.config,
-          `/t/${this.tenant.slug}?checkout=return`,
-        ),
+        returnUrl,
       };
     }
     check(
@@ -991,6 +1011,6 @@ export class StripeBilling implements BillingSource {
       this.options(),
     ))
       result.push(s.id);
-    return result;
+    return result.concat(await bundleSessionIds(this));
   }
 }
