@@ -6,8 +6,10 @@ private updates. Publish updates for WordPress, Joomla, Electron, Tauri, Sparkle
 JetBrains, or a [generic client](docs/platform-support.md).
 
 Start with [complimentary licenses](docs/seller-guide.md#issue-a-complimentary-license)
-that set an expiration date and an installation allowance. To sell, add monthly
-or annual plans through your own Stripe account. Customers receive their keys by
+that set an expiration date and an installation allowance. Sell monthly, annual,
+or lifetime plans through your own Stripe account. Create
+[fixed or build-your-own bundles](docs/seller-guide.md#sell-a-bundle) alongside
+individual products. Customers receive their keys by
 email and can manage their installations in the portal. Expiration stops new
 activations, downloads, and updates while installed software keeps working.
 

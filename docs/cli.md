@@ -53,6 +53,9 @@ requirements still apply.
 | Command | Input and purpose |
 | --- | --- |
 | `promotions-list` | No input. List active Stripe promotion codes. Requires `read`. |
+| `bundle-offers` | No input. List bundle offers and reusable collections. Requires `read`. |
+| `bundle-offer-save` / `bundle-collection-save` | Save the structured [offer or collection](api.md#bundle-offers-and-collections). Requires `catalog:write`. |
+| `bundle-checkout-create` | `{offerId, revision, requestId, productIds, email, uiMode?}`. Starts [bundle checkout](api.md#bundle-checkout). |
 | `licenses-list` | `{productId?, provenance?, status?, expiringWithinDays?, q?, limit?, after?}`. Requires `read`. Pass `nextCursor` as `after` for the next page. |
 | `licenses-export` | `{format?, productId?, provenance?, status?, expiringWithinDays?, q?, output}`. Requires `data:export`. Set `format` to `csv` or `json` and `output` to a new private file path. |
 | `license-detail` | `{id, after?, limit?}`; a license and a page of installations. Follow `nextCursor` until null. |

@@ -604,7 +604,7 @@ test("platform SMTP failures consume the shared daily attempt budget and retry w
 
 test("sign-in mail floods cannot starve account security mail, and expired sign-in links skip SMTP", async (t) => {
   const f = await fixture(t);
-  let clock = Date.now();
+  let clock = Date.UTC(2026, 0, 1, 12);
   t.mock.method(Date, "now", () => clock);
   const queue = async (id: string, kind: string, created_at = clock) =>
     f.db("platform_emails").insert({

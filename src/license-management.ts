@@ -29,7 +29,6 @@ const displayOrder: readonly LicenseStatus[] = [
   "expired",
   "canceled",
   "expiring",
-  "active",
 ];
 
 export const licenseFilterSchema = z
@@ -63,9 +62,11 @@ type LicenseFilters = z.infer<typeof licenseFilterSchema>;
 type LicenseUpdate = z.infer<typeof licenseUpdateSchema>;
 type LicenseActor = { type: "seller" | "api_key"; id: string };
 type SellerLicenseRow = License & {
+  provenance: NonNullable<License["provenance"]>;
   customer_email: string;
   product_name: string;
   plan_name: string | null;
+  bundle_name: string | null;
 };
 
 function sellerLicenseRows(db: DB, tenantId: string) {
@@ -91,11 +92,18 @@ function sellerLicenseRows(db: DB, tenantId: string) {
         "l.tenant_id",
       );
     })
+    .leftJoin("bundle_order_items as item", function () {
+      this.on("item.license_id", "l.id").andOn("item.tenant_id", "l.tenant_id");
+    })
+    .leftJoin("bundle_orders as orders", function () {
+      this.on("orders.id", "item.order_id").andOn("orders.tenant_id", "item.tenant_id");
+    })
     .where("l.tenant_id", tenantId)
     .select<SellerLicenseRow[]>("l.*", {
       customer_email: "c.email",
       product_name: "p.name",
       plan_name: "pl.name",
+      bundle_name: "orders.offer_name",
     });
 }
 
@@ -109,11 +117,11 @@ function licenseState(
   const suspended = !!license.suspended;
   const lifetime = license.billing_status === "lifetime";
   const canceled = license.billing_status === "canceled";
-  const entitled = end > now && !revoked && !suspended;
+  const entitled = Number.isFinite(end) && end > now && !revoked && !suspended;
   return {
     active: entitled,
     expiring: entitled && !lifetime && end <= now + expiringWithinDays * day,
-    expired: !revoked && !suspended && !lifetime && end <= now,
+    expired: !revoked && !suspended && !lifetime && !entitled,
     pending: !revoked && !suspended && !lifetime && end <= 0,
     canceled,
     revoked,
@@ -145,10 +153,10 @@ async function sellerLicenseSummary(
     product_id: row.product_id,
     product_name: row.product_name,
     plan_id: license.plan_id,
-    plan_name: plan ?? "Complimentary",
-    provenance: row.provenance ?? "paid",
+    plan_name: plan ?? row.bundle_name ?? "Complimentary",
+    provenance: row.provenance,
     billing_status: row.billing_status,
-    status: displayOrder.find((status) => state[status]) ?? "expired",
+    status: displayOrder.find((status) => state[status]) ?? "active",
     entitled: state.active,
     site_allowance: license.site_allowance,
     active_installations: 0,

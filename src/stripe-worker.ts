@@ -6,6 +6,7 @@ import { hash } from "./crypto.ts";
 import { check } from "./errors.ts";
 import { LIFETIME_PAID_THROUGH } from "./licensing.ts";
 import { workerTurn, type WorkerFact } from "./worker-continuation.ts";
+import { checkoutAccount, checkoutEvidence, type CheckoutEvidence } from "./bundle-orders.ts";
 
 const providerId = (value: string | { id: string } | null | undefined) =>
   typeof value === "string" ? value : value?.id;
@@ -48,10 +49,11 @@ function nextPage<T extends { id: string }>(page: Stripe.ApiList<T>) {
 }
 
 interface OneTimeState {
-  version: 1; target: string; revision: number; identity: string;
-  phase: "session" | "customer" | "charges" | "disputes" | "done";
+  version: 2; target: string; revision: number; identity: string;
+  phase: "session" | "customer" | "intent" | "charges" | "disputes" | "done";
   customerId: string; email: string; intentId?: string | undefined; priceId?: string | undefined;
   renewLicenseId?: string | undefined; currency: string;
+  checkout?: CheckoutEvidence;
   paid: number; refunded: number; paidAt: number; suspended: boolean;
   chargeCursor: string | null; chargeMore: boolean;
   disputedCharges: string[]; disputeCursor: string | null;
@@ -64,7 +66,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
   const revision = turn ? Number((await source.db("locks")
     .where({ id: reconciliationLockId(source.tenant.id, target) }).first())?.version ?? 0) : 0;
   const initial: OneTimeState = {
-    version: 1, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
+    version: 2, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
     customerId: "", email: "", currency: "", paid: 0, refunded: 0, paidAt: 0,
     suspended: false, chargeCursor: null, chargeMore: false, disputedCharges: [], disputeCursor: null,
   };
@@ -83,6 +85,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
           sessionId, { expand: ["line_items"] }, options,
         ));
         check(session.id === sessionId && session.mode === "payment", 502, "billing_mismatch", "Billing snapshot mismatch.");
+        state.checkout = checkoutEvidence(session, checkoutAccount(source));
         state.customerId = providerId(session.customer) ?? "";
         state.renewLicenseId = session.metadata?.renew_license_id || undefined;
         if (session.payment_status === "paid" && (session.amount_total ?? 0) > 0) {
@@ -98,7 +101,26 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
       case "customer": {
         const customer = await read((options) => source.stripe.customers.retrieve(state.customerId, {}, options));
         state.email = customer.deleted ? "" : customer.email ?? "";
-        state.phase = state.intentId && state.priceId ? "charges" : "done";
+        const checkout = state.checkout;
+        if (state.intentId && state.priceId) state.phase = "charges";
+        else if (checkout?.orderId && checkout.intentId && checkout.sessionStatus === "complete" && checkout.paymentStatus === "unpaid")
+          state.phase = "intent";
+        else state.phase = "done";
+        break;
+      }
+      case "intent": {
+        const checkout = state.checkout!;
+        const intent = await read((options) => source.stripe.paymentIntents.retrieve(checkout.intentId!, {}, options));
+        check(
+          intent.id === checkout.intentId && intent.livemode === checkout.livemode &&
+            providerId(intent.customer) === state.customerId,
+          502, "billing_mismatch", "Billing snapshot mismatch.",
+        );
+        // A completed Checkout whose bank payment failed cannot be reopened.
+        // An in-flight intent may still settle, even after the browser leaves.
+        checkout.failed = intent.status === "canceled" ||
+          (intent.status === "requires_payment_method" && intent.last_payment_error != null);
+        state.phase = "done";
         break;
       }
       case "charges": {
@@ -141,10 +163,12 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
       }
       case "done": {
         turn?.beginApply();
+        check(state.checkout, 502, "billing_mismatch", "Checkout payment evidence is incomplete.");
         const settled = state.paid > 0;
         const invoiceId = state.intentId ?? sessionId;
         return {
           subscriptionId: target, oneTimePaymentId: sessionId, renewLicenseId: state.renewLicenseId,
+          oneTimeSession: state.checkout,
           customerId: state.customerId, email: state.email, billingStatus: "lifetime",
           suspended: state.suspended, fullyRefunded: settled && state.refunded >= state.paid,
           grants: settled ? [{

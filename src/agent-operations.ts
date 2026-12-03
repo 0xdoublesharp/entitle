@@ -3,6 +3,8 @@ import { genericApi } from "./cli-api.ts";
 import { readRegularFile } from "./cli-files.ts";
 import { publisherInputSchema } from "./oidc-schema.ts";
 import { strongIntentSchema } from "./strong-schema.ts";
+import { bundleCollectionInput, bundleOfferInput } from "./bundle-offers.ts";
+import { bundleCheckoutInput } from "./bundle-orders.ts";
 
 const id = z
   .string()
@@ -178,6 +180,32 @@ export const agentOperations: Record<string, Operation> = {
     destructive: true,
     route: (v) => `/plans/${routeId(v, "id")}/archive`,
     body: (v) => ({ archived: v.archived }),
+  },
+  "bundle-offers": {
+    description: "List workspace bundle offers and reusable product collections.",
+    schema: empty,
+    mode: "api",
+    method: "GET",
+    route: () => "/bundle-offers",
+    readOnly: true,
+  },
+  "bundle-offer-save": {
+    description: "Create or edit a fixed or choose-your-own bundle offer. An edit requires the offer ID and expected revision.",
+    schema: bundleOfferInput,
+    mode: "api",
+    method: "POST",
+    route: () => "/bundle-offers",
+    destructive: true,
+    body: (v) => v,
+  },
+  "bundle-collection-save": {
+    description: "Create or edit a reusable bundle product collection. An edit requires the collection ID and expected revision.",
+    schema: bundleCollectionInput,
+    mode: "api",
+    method: "POST",
+    route: () => "/bundle-collections",
+    destructive: true,
+    body: (v) => v,
   },
   "release-publish": {
     description:
@@ -779,6 +807,14 @@ export const agentOperations: Record<string, Operation> = {
     destructive: false,
     route: (_v, e) => `${tenantPath(e)}/checkout`,
     body: (v) => v,
+  },
+  "bundle-checkout-create": {
+    description: "Start a one-time bundle checkout for an offer revision and selected product IDs. Reuse the request ID when retrying the same purchase.",
+    schema: bundleCheckoutInput.extend({ offerId: id.max(64), email: z.email().max(254) }),
+    mode: "request",
+    method: "POST",
+    route: (v, e) => `${tenantPath(e)}/bundle-offers/${routeId(v, "offerId")}/checkout`,
+    body: ({ offerId: _offerId, ...checkout }) => checkout,
   },
   "activation-status": {
     description:

@@ -173,6 +173,8 @@ const fetcher: typeof fetch = async (input, init = {}) => {
       : denied();
   if (call.path.endsWith("/seller/overview"))
     return Response.json(getOverview());
+  if (call.path.endsWith("/seller/bundle-offers"))
+    return Response.json({ offers: [], collections: [] });
   if (
     call.path.endsWith("/seller/exports") &&
     (!call.init.method || call.init.method === "GET")
@@ -2513,13 +2515,14 @@ test("license table searches, combines filters, sorts numbers and dates, and res
   assert.deepEqual(rows(), []);
   assert.match(el("#licenses-table").textContent!, /No licenses match/);
   await click("Clear filters");
-  await click("Seats");
+  await input("#license-sort", "Seats", "change");
   assert.deepEqual(rows(), ["d", "a", "c", "b"]);
   assert.equal(
     el('#licenses-table th[aria-sort="ascending"]').textContent,
     "Seats",
   );
-  await click("Seats");
+  el<HTMLButtonElement>(".license-sort-direction").click();
+  await flush();
   assert.deepEqual(rows(), ["b", "c", "a", "d"]);
   await click("Paid through / Expires");
   assert.deepEqual(rows(), ["c", "a", "b", "d"]);
@@ -2569,7 +2572,7 @@ test("license table searches, combines filters, sorts numbers and dates, and res
 test("seller navigation shows one focused section and keeps creation forms out of the overview", async () => {
   await mount();
   const nav = el('nav[aria-label="Workspace navigation"]');
-  assert.equal(nav.querySelectorAll("button").length, 15);
+  assert.equal(nav.querySelectorAll("button").length, 16);
   assert.equal(el<HTMLElement>("#seller-panel-overview").hidden, false);
   assert.equal(el<HTMLElement>("#seller-panel-products").hidden, true);
   assert.equal(el(".overview-summary").querySelectorAll(".metric").length, 4);
@@ -2586,6 +2589,7 @@ test("seller navigation shows one focused section and keeps creation forms out o
   for (const [id, label] of [
     ["overview", "Overview"],
     ["products", "Products"],
+    ["bundles", "Bundles"],
     ["releases", "Releases"],
     ["licenses", "Licenses"],
     ["setup", "Client setup"],
@@ -2614,6 +2618,63 @@ test("seller navigation shows one focused section and keeps creation forms out o
       ).open,
       false,
     );
+});
+
+test("bundle offer loading can be retried, and inactive panels ignore late authorization errors", async () => {
+  let requests = 0;
+  let resolve!: (value: Response) => void;
+  let resolveReload!: (value: Response) => void;
+  const late = new Promise<Response>((done) => { resolve = done; });
+  const lateReload = new Promise<Response>((done) => { resolveReload = done; });
+  await mount("/seller", () => {
+    routes.set("GET /api/v1/tenants/alpha/seller/bundle-offers", () => {
+      requests++;
+      if (requests === 1) return denied(503, "Bundle catalog is unavailable.");
+      if (requests === 2) return Response.json({ offers: [], collections: [] });
+      return requests === 3 ? late : lateReload;
+    });
+  });
+  await click("Bundles");
+  assert.match(text(), /Bundle catalog is unavailable/);
+  await click("Reload bundle offers");
+  assert.match(text(), /Create a fixed bundle/);
+  await click("Reload");
+  await click("Products");
+  resolve(denied());
+  await flush();
+  assert.equal(el("h1").textContent, "Products");
+  assert.equal(el<HTMLElement>("#seller-panel-products").hidden, false);
+  await click("Bundles");
+  await click("Products");
+  resolveReload(Response.json({ offers: [], collections: [] }));
+  await flush();
+  assert.equal(el("h1").textContent, "Products");
+  assert.equal(requests, 4);
+});
+
+test("leaving bundle forms during a save keeps the next seller panel independent", async () => {
+  for (const [label, form, route] of [
+    ["New offer", ".bundle-offer-form", "bundle-offers"],
+    ["New collection", ".bundle-collection-form", "bundle-collections"],
+  ] as const) {
+    let resolve!: (value: Response) => void;
+    const pending = new Promise<Response>((done) => { resolve = done; });
+    await mount("/seller", () => {
+      getOverview = () => ({ ...overview(), products: [] });
+      routes.set(`POST /api/v1/tenants/alpha/seller/${route}`, () => pending);
+    });
+    await click("Bundles");
+    await click(label);
+    assert.match(el(form).textContent!, /None available/);
+    await submit(form);
+    await submit(form);
+    await click("Products");
+    resolve(Response.json({ ok: true }));
+    await flush();
+    assert.equal(el("h1").textContent, "Products");
+    assert.equal(calls.filter((call) => call.init.method === "POST" && call.path.endsWith(`/seller/${route}`)).length, 1);
+    assert.equal(calls.filter((call) => call.init.method !== "POST" && call.path.endsWith("/seller/bundle-offers")).length, 1);
+  }
 });
 
 test("navigation retains draft fields, refresh keeps context and workspace/session changes reset it", async () => {
@@ -3783,7 +3844,31 @@ test("marketing documentation is static and points account actions to the config
     assert.ok(matches.querySelector('a[href="#webhooks"]'));
     assert.equal(matches.querySelector('a[href="#licensing"]'), null);
     assert.ok(el("#licensing"));
-    await input("#docs-search", "");
+    const browse = el<HTMLDetailsElement>(".docs-mobile-nav");
+    const search = el<HTMLInputElement>("#docs-search");
+    browse.open = true;
+    browse.dispatchEvent(new dom.Event("toggle") as unknown as Event);
+    await flush();
+    assert.equal(search.value, "");
+    search.focus();
+    assert.equal(browse.open, false);
+    await input("#docs-search", "webhooks");
+    search.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape" }) as unknown as Event);
+    await flush();
+    assert.equal(search.value, "");
+    await input("#docs-search", "webhooks");
+    el<HTMLAnchorElement>('.docs-search-results a[href="#webhooks"]').click();
+    await flush();
+    assert.equal(search.value, "");
+    assert.equal(dom.document.activeElement?.id, "webhooks");
+    browse.open = true;
+    const link = el<HTMLAnchorElement>('.docs-mobile-links a[href="#licensing"]');
+    link.dispatchEvent(new dom.MouseEvent("click", { ctrlKey: true, cancelable: true }) as unknown as Event);
+    assert.equal(browse.open, true);
+    link.click();
+    await flush();
+    assert.equal(browse.open, false);
+    assert.equal(dom.document.activeElement?.id, "licensing");
     assert.doesNotMatch(text(), /Loading server limits/);
     assert.ok(dom.document.querySelector('a[href="/app/seller"]'));
     assert.ok(dom.document.querySelector('a[href="/app/docs#server-limits"]'));
@@ -4606,6 +4691,9 @@ test("empty workspace actions keep DOM order, license billing labels capitalize 
     startSetup.compareDocumentPosition(createFirst) &
       dom.Node.DOCUMENT_POSITION_FOLLOWING,
   );
+  await click("Create your first product");
+  assert.equal(el("main h1").textContent, "Products");
+  assert.equal(dom.document.activeElement?.id, "product-name");
   await mount("/seller", () => {
     getOverview = () => {
       const data = overview();

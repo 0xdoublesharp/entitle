@@ -269,12 +269,12 @@ On each connected account, create monthly or annual recurring prices and configu
 
 Buyer forms use Stripe Payment Element with Checkout Sessions. Hosted mode uses the same connected account ID on server and browser; standalone uses the configured merchant account and omits the connected-account option. Styling uses Elements Appearance. Stripe.js loads directly from Stripe; our server receives no card data. The narrowly scoped CSP allows Stripe's script/frame/API and Link origins. Hosted Checkout remains available to API integrators; platform subscription checkout and Customer Portal remain Stripe-hosted. Independent seller websites can proxy guest checkout only if they relay the issuing browser's checkout cookie. Existing customers must use the hosted buyer sign-in flow, or an integration proxying the complete same-origin session flow. A general cross-domain customer authentication bridge is not included; see the Elements design.
 
-Use Stripe API2026-09-30.endive. Standalone receives merchant events only at `/api/v1/stripe/merchant-webhook`, signed with STRIPE_WEBHOOK_SECRET. Include checkout.session.completed/async_payment_succeeded, invoice.paid/payment_failed, customer.subscription.created/updated/deleted, charge.refunded, refund.created/updated and charge.dispute.created/updated/closed.
+Use Stripe API2026-09-30.endive. Standalone receives merchant events only at `/api/v1/stripe/merchant-webhook`, signed with STRIPE_WEBHOOK_SECRET. Include checkout.session.completed/async_payment_succeeded/async_payment_failed/expired, invoice.paid/payment_failed, customer.subscription.created/updated/deleted, charge.refunded, refund.created/updated and charge.dispute.created/updated/closed.
 
 Hosted mode instead registers two signed raw-body webhook endpoints:
 
 - `/api/v1/stripe/platform-webhook`: events on the platform account, signed with `STRIPE_WEBHOOK_SECRET`. Subscribe to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `refund.created`, `refund.updated`, `charge.dispute.created`, `charge.dispute.updated` and `charge.dispute.closed`. Payments, refunds and disputes trigger canonical platform entitlement reconciliation as well as subscription changes.
-- `/api/v1/stripe/connect-webhook`: connected account events, signed with STRIPE_CONNECT_WEBHOOK_SECRET. Include account.application.deauthorized/account.updated, checkout.session.completed/async_payment_succeeded, invoice.paid/payment_failed, customer.subscription.created/updated/deleted, charge.refunded, refund.created/updated and charge.dispute.created/updated/closed.
+- `/api/v1/stripe/connect-webhook`: connected account events, signed with STRIPE_CONNECT_WEBHOOK_SECRET. Include account.application.deauthorized/account.updated, checkout.session.completed/async_payment_succeeded/async_payment_failed/expired, invoice.paid/payment_failed, customer.subscription.created/updated/deleted, charge.refunded, refund.created/updated and charge.dispute.created/updated/closed.
 
 For normal test-mode merchant or platform billing, register the same endpoint
 families in Stripe test mode with matching test keys and `STRIPE_LIVE_MODE=false`.
@@ -412,6 +412,7 @@ Optional Stripe sandbox mode uses a complete separate test set:
 `${PUBLIC_ORIGIN}/api/v1/stripe/sandbox-webhook` in Stripe test mode, using that
 endpoint's signing secret as `STRIPE_TEST_WEBHOOK_SECRET`. Subscribe to
 `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`checkout.session.async_payment_failed`, `checkout.session.expired`,
 `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created`,
 `customer.subscription.updated`, `customer.subscription.deleted`,
 `charge.refunded`, `refund.created`, `refund.updated`, `charge.dispute.created`,

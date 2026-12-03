@@ -301,6 +301,47 @@ const mockInventory = (
   publishers: [],
 });
 
+test("trusted publisher listings render optional issuer and claim details without placeholders", async () => {
+  const panel = await mockPanel((path) =>
+    path.endsWith("/account/security")
+      ? { factors: [] }
+      : {
+          ...mockInventory(),
+          publishers: [
+            {
+              id: "existing-publisher",
+              name: "Release publisher",
+              provider: "github",
+              subject: "repo:owner/project:environment:production",
+              issuer: null,
+              claims: {},
+              revoked_at: null,
+            },
+            {
+              id: "new-publisher",
+              name: "Custom publisher",
+              provider: "custom",
+              subject: "project:other",
+              issuer: "https://custom.example.test",
+              claims: { project_id: "123" },
+              revoked_at: null,
+            },
+          ],
+        },
+  );
+  try {
+    const publisher = [...dom.document.querySelectorAll(".feature-session")]
+      .find((row) => row.textContent?.includes("Release publisher"));
+    assert.ok(publisher);
+    assert.match(publisher.textContent!, /github.*repo:owner\/project:environment:production/);
+    assert.doesNotMatch(publisher.textContent!, /null|undefined/);
+    assert.match(publisher.textContent!, /Revoke publisher/);
+    assert.match(dom.document.body.textContent!, /Custom publisher.*https:\/\/custom.example.test.*project_id: 123/s);
+  } finally {
+    panel.unmount();
+  }
+});
+
 test("publishing UI emits expired on a 401 and handles an operator disabling every provider", async () => {
   let expired = 0;
   const bad = await mockPanel(

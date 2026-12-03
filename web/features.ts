@@ -2343,12 +2343,10 @@ export const SellerFeaturePanel = defineComponent({
           h(
             "h2",
             { class: "feature-panel-title" },
-            panels[props.page]
-              ? [
-                  icon(panels[props.page]!.glyph),
-                  h("span", panels[props.page]!.title),
-                ]
-              : undefined,
+            [
+              icon(panels[props.page]!.glyph),
+              h("span", panels[props.page]!.title),
+            ],
           ),
           loading.value
             ? h("p", { role: "status" }, "Loading settings…")

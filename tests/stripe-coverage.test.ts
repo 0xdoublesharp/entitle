@@ -345,6 +345,33 @@ test("the merchant worker discards incompatible resolver and snapshot checkpoint
   assert.equal(requests.filter(request => request.path === "/v1/subscriptions/sub_1").length, 3);
 });
 
+test("direct and bounded subscription snapshots preserve the canonical renewal reference", async () => {
+  await mappedPlan();
+  routes.set("GET /v1/subscriptions/sub_1", () => ({
+    id: "sub_1", status: "active", customer: "cus_1",
+    metadata: { renew_license_id: "license-to-renew" },
+  }));
+  const source = adapter();
+  const direct = await source.snapshot("sub_1");
+  const bounded = await merchantWorker(source, () => source.snapshot("sub_1"));
+  assert.equal(direct.renewLicenseId, "license-to-renew");
+  assert.deepEqual(bounded, direct);
+});
+
+test("a provider Checkout without a customer or total stays unfulfilled in a fresh bounded read", async () => {
+  const session = "cs_unattributed";
+  routes.set(`GET /v1/checkout/sessions/${session}`, () => ({
+    id: session, mode: "payment", customer: null,
+    amount_total: null, currency: null, payment_status: "paid",
+    status: "complete", livemode: false, metadata: null, payment_intent: null,
+  }));
+  const source = adapter();
+  const snapshot = await merchantWorker(source, () => source.snapshot(`one_time:${session}`));
+  assert.equal(snapshot.oneTimePaymentId, session);
+  assert.equal(snapshot.customerId, "");
+  assert.deepEqual(snapshot.grants, []);
+});
+
 test("cash and credit invoices reconcile linked proration and balance reversals in both billing paths", async () => {
   await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
   await db("plans").insert(plan);
@@ -433,6 +460,7 @@ test("cash and credit invoices reconcile linked proration and balance reversals 
     await billing.receive({ id, type: "charge.refund.updated", data: { object: { id: "re_credit" } } });
     for (let turn = 0; turn < 40; turn++) {
       const source = adapter();
+      if (id === "evt_credit_reversed") delete source.config.stripeLiveMode;
       const startRequests = requests.length;
       await new Billing(db, licenses, source).run(
         (event) => source.resolveSubscription(event),

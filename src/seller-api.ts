@@ -30,6 +30,7 @@ import {
 import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
 import { isSupportedPlanPrice, promotionCoupon } from "./stripe.ts";
+import { bundleSellerRoutes } from "./bundle-offer-api.ts";
 const slug = z
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
@@ -39,6 +40,7 @@ const slug = z
 type SellerLicense = License & {
   product_name: string;
   customer_email: string;
+  bundle_name: string | null;
 };
 
 function sellerLicenses(db: DB, tenantId: string) {
@@ -57,10 +59,17 @@ function sellerLicenses(db: DB, tenantId: string) {
         "licenses.tenant_id",
       );
     })
+    .leftJoin("bundle_order_items as item", function () {
+      this.on("item.license_id", "licenses.id").andOn("item.tenant_id", "licenses.tenant_id");
+    })
+    .leftJoin("bundle_orders as orders", function () {
+      this.on("orders.id", "item.order_id").andOn("orders.tenant_id", "item.tenant_id");
+    })
     .where("licenses.tenant_id", tenantId)
     .select<SellerLicense[]>("licenses.*", {
       product_name: "products.name",
       customer_email: "customers.email",
+      bundle_name: "orders.offer_name",
     });
 }
 
@@ -80,7 +89,7 @@ function sellerLicense(license: SellerLicense, planName: string | undefined) {
     refund_revoked: license.refund_revoked,
     suspended: !!license.suspended,
     product_name: license.product_name,
-    plan_name: planName ?? "Complimentary",
+    plan_name: planName ?? license.bundle_name ?? "Complimentary",
     customer_email: license.customer_email,
   };
 }
@@ -114,6 +123,7 @@ export async function sellerRoutes(
       "Route not found.",
     );
     const mutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+    const bundleCatalogMutation = route.endsWith("/bundle-offers") || route.endsWith("/bundle-collections");
     const interactive =
       route.includes("/keys") ||
       route.includes("/stripe/") ||
@@ -131,7 +141,7 @@ export async function sellerRoutes(
           ? route.endsWith("/licenses/export")
             ? "data:export"
             : "read"
-          : route.endsWith("/products") || route.includes("/plans/")
+          : route.endsWith("/products") || route.includes("/plans/") || bundleCatalogMutation
             ? "catalog:write"
             : route.includes("/releases/") || route.includes("/assets/")
               ? "releases:write"
@@ -170,6 +180,7 @@ export async function sellerRoutes(
     const capacity =
       mutation &&
       (route.endsWith("/products") ||
+        bundleCatalogMutation ||
         route.endsWith("/releases/:product/:version") ||
         route.endsWith("/assets/:product/:version") ||
         route.includes("/local/") ||
@@ -223,6 +234,7 @@ export async function sellerRoutes(
       created_at: Date.now(),
     });
   }
+  await bundleSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
     const { db, tenant, config, licensing } = context(req);
     const products = await db("products").where({ tenant_id: tenant.id });
@@ -591,6 +603,10 @@ export async function sellerRoutes(
           });
       else await tx("products").insert(product);
       for (const plan of plans) {
+        const bundle = await tx("bundle_offers")
+          .where({ tenant_id: tenant.id, stripe_price_id: plan.priceId })
+          .first("id");
+        check(!bundle, 409, "price_conflict", "This Stripe price is already used by a bundle offer.");
         const found = await tx("plans")
           .where({ tenant_id: tenant.id, stripe_price_id: plan.priceId })
           .first();

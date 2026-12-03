@@ -48,7 +48,7 @@ test("checkout reads current promotion settings and attaches only one discount m
     unit_amount: 1000,
     recurring: { interval: "year", interval_count: 1 },
   };
-  let coupon: object | null = {
+  let coupon: object | string | null = {
     valid: true,
     percent_off: 30,
     amount_off: null,
@@ -110,6 +110,11 @@ test("checkout reads current promotion settings and attaches only one discount m
   ]);
   assert.equal(Object.hasOwn(sessions.at(-1)!, "allow_promotion_codes"), false);
   await assert.rejects(checkout("OTHER"), {
+    status: 400,
+    code: "invalid_promotion_code",
+  });
+  coupon = "coupon_unexpanded";
+  await assert.rejects(checkout("SALE30"), {
     status: 400,
     code: "invalid_promotion_code",
   });
@@ -350,4 +355,131 @@ test("seller settings, lifetime prices, and promotion summaries reach the buyer 
       },
     ],
   });
+});
+
+test("hosted promotion summaries require a connected merchant and preserve fixed amount coupons", async (t) => {
+  const root = await mkdtemp("/Volumes/Scratch/entitle/tmp/hosted-promotions-");
+  const db = createDb("sqlite::memory:");
+  t.after(async () => {
+    await db.destroy();
+    await rm(root, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const config = loadConfig({
+    DEPLOYMENT_MODE: "hosted",
+    APP_SECRET: "22".repeat(32),
+    OPERATOR_TOKEN: "x".repeat(32),
+    DATA_DIR: root,
+    STRIPE_SECRET_KEY: "sk_test_fixture",
+    STRIPE_WEBHOOK_SECRET: "whsec_fixture",
+  });
+  const key = `DE-TK-${"P".repeat(43)}`;
+  const now = Date.now();
+  await db("tenant_api_keys").insert({
+    id: "test-key",
+    tenant_id: "primary",
+    name: "Promotion reader",
+    key_hash: hash(key),
+    scopes: JSON.stringify(["read"]),
+    display_prefix: "test",
+    created_at: now,
+    expires_at: now + 60000,
+  });
+  let reads = 0;
+  const app = await buildApp(
+    config,
+    db,
+    { send: async () => {} },
+    {
+      store: new InMemoryArtifactStore(),
+      stripeFactory: (tenant) => {
+        const source = new StripeBilling(db, config, tenant);
+        source.stripe = {
+          promotionCodes: {
+            list: async (
+              _params: Stripe.PromotionCodeListParams,
+              options: Stripe.RequestOptions,
+            ) => {
+              assert.equal(options.stripeAccount, "acct_promotions");
+              reads++;
+              const coupon = {
+                id: "promo_saved",
+                active: true,
+                code: "SAVE3",
+                times_redeemed: 0,
+                max_redemptions: null,
+                expires_at: null,
+                promotion: {
+                  coupon: {
+                    amount_off: 300,
+                    currency: "usd",
+                    percent_off: null,
+                    duration: "once",
+                    duration_in_months: null,
+                  },
+                },
+              };
+              return {
+                data: [
+                  coupon,
+                  {
+                    ...coupon,
+                    id: "promo_missing",
+                    code: "MISSING",
+                    promotion: { coupon: "coupon_id" },
+                  },
+                ],
+              };
+            },
+          },
+        } as unknown as Stripe;
+        return source;
+      },
+    },
+  );
+  t.after(() => app.close());
+  await app.ready();
+  const get = () =>
+    app.inject({
+      url: "/api/v1/tenants/primary/seller/promotions",
+      headers: { authorization: `Bearer ${key}` },
+    });
+  const disconnected = await get();
+  assert.equal(disconnected.statusCode, 409, disconnected.body);
+  assert.equal(disconnected.json().error.code, "stripe_not_connected");
+  assert.equal(reads, 0);
+  await db("tenants")
+    .where({ id: "primary" })
+    .update({
+      stripe_account_id: "acct_promotions",
+      stripe_status: "connected",
+    });
+  const connected = await get();
+  assert.equal(connected.statusCode, 200, connected.body);
+  assert.deepEqual(
+    connected
+      .json()
+      .promotions.map(
+        (row: {
+          code: string;
+          amountOff: number | null;
+          percentOff: number | null;
+          currency: string | null;
+          duration: string | null;
+          durationInMonths: number | null;
+        }) => [
+          row.code,
+          row.amountOff,
+          row.percentOff,
+          row.currency,
+          row.duration,
+          row.durationInMonths,
+        ],
+      ),
+    [
+      ["SAVE3", 300, null, "usd", "once", null],
+      ["MISSING", null, null, null, null, null],
+    ],
+  );
+  assert.equal(reads, 1);
 });

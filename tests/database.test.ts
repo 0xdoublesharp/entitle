@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createDb, migrate, tables, type DB } from "../src/db.ts";
+import { createDb, createTenant, migrate, reset, tables, type DB } from "../src/db.ts";
 import { randomUUID } from "node:crypto";
 import { down } from "../src/migrations/001_initial.ts";
 import { down as downIdentity } from "../src/migrations/002_plugin_identity.ts";
 import { up as workerGrantIndex } from "../src/migrations/017_worker_grant_index.ts";
 import { up as workerPrivacyReceiptIndex } from "../src/migrations/018_worker_privacy_receipt_index.ts";
+import { isolatedDatabase } from "./helpers/database.ts";
 
 test("worker privacy metadata seeks bounded tenant and exact closure receipt prefixes", async () => {
   const root = await mkdtemp("/Volumes/Scratch/entitle/tmp/worker-privacy-index-");
@@ -138,6 +139,7 @@ test("SQLite migration preserves constraints and reruns without deleting records
       "021_auth_capabilities",
       "022_plan_catalog_fields",
       "023_licensing_commerce_growth",
+      "024_bundle_offers",
     ]);
     await assert.rejects(
       db("plans").insert({
@@ -192,6 +194,157 @@ test("plan catalog migration resumes after a partially applied schema change", a
     await db.destroy();
   }
 });
+
+test("worker checkpoints survive migration resume and payment history rollback requires a backup", async () => {
+  const db = createDb("sqlite::memory:");
+  try {
+    await migrate(db);
+    const checkpoints =
+      await import("../src/migrations/016_worker_continuations.ts");
+    const grantIndex =
+      await import("../src/migrations/017_worker_grant_index.ts");
+    const privacyIndex =
+      await import("../src/migrations/018_worker_privacy_receipt_index.ts");
+    const commerce =
+      await import("../src/migrations/023_licensing_commerce_growth.ts");
+    const continuation = {
+      scope: "test-checkout",
+      slot: "session",
+      payload: '{"phase":"settled"}',
+      updated_at: 3000,
+      completed: 0,
+      lease_owner: "test-worker",
+    };
+    const fact = {
+      scope: continuation.scope,
+      slot: continuation.slot,
+      kind: "payment",
+      id: "session-id",
+      payload: '{"amount":1200}',
+      position: 1,
+    };
+    await db("worker_continuations").insert(continuation);
+    await db("worker_continuation_facts").insert(fact);
+    await checkpoints.up(db);
+    assert.deepEqual(await db("worker_continuations").first(), continuation);
+    assert.deepEqual(await db("worker_continuation_facts").first(), fact);
+    await assert.rejects(
+      checkpoints.down(),
+      /requires restoring a matching backup/,
+    );
+    for (const migration of [grantIndex, privacyIndex, commerce])
+      await assert.rejects(migration.down(), /Restore a backup/);
+    assert.deepEqual(await db("worker_continuations").first(), continuation);
+  } finally {
+    await db.destroy();
+  }
+});
+
+for (const [engine, url] of [
+  ["SQLite", ""],
+  ["PostgreSQL", process.env.TEST_POSTGRES_DATABASE_URL],
+  ["MySQL", process.env.TEST_MYSQL_DATABASE_URL],
+] as const)
+  test(
+    `${engine} bundle migration resumes with existing orders and enforces tenant and retry constraints`,
+    { skip: url === undefined },
+    async () => {
+      const fixture = await isolatedDatabase("sqlite::memory:", url);
+      const { db } = fixture;
+      try {
+        const { up, down } =
+          await import("../src/migrations/024_bundle_offers.ts");
+        await migrate(db);
+        await createTenant(db, { id: "other", slug: "other", name: "Other" });
+        await db("products").insert([
+          {
+            tenant_id: "primary",
+            id: "product",
+            slug: "product",
+            name: "Product",
+          },
+          {
+            tenant_id: "other",
+            id: "foreign",
+            slug: "foreign",
+            name: "Foreign",
+          },
+        ]);
+        await db("customers").insert({
+          tenant_id: "primary",
+          id: "buyer",
+          email: "buyer@example.test",
+        });
+        const price = {
+          stripe_price_id: "price_bundle",
+          unit_amount: 1200,
+          currency: "usd",
+        };
+        await db("bundle_offers").insert({
+          tenant_id: "primary",
+          id: "offer",
+          slug: "offer",
+          name: "Offer",
+          description: "",
+          status: "published",
+          rules: "{}",
+          revision: 1,
+          updated_at: 1,
+          ...price,
+        });
+        const order = {
+          tenant_id: "primary",
+          id: "order",
+          offer_id: "offer",
+          offer_name: "Offer",
+          customer_id: "buyer",
+          request_id: "request",
+          request_hash: "hash",
+          stripe_live_mode: 0,
+          status: "pending",
+          created_at: 1,
+          updated_at: 1,
+          ...price,
+        };
+        await db("bundle_orders").insert(order);
+        await db.schema.dropTable("bundle_order_items");
+        await db("knex_migrations")
+          .where({ name: "024_bundle_offers" })
+          .delete();
+        await migrate(db);
+        await up(db);
+        assert.equal(
+          (await db("bundle_orders").where({ id: "order" }).first())
+            .lease_until,
+          0,
+        );
+        await assert.rejects(
+          db("bundle_orders").insert({ ...order, id: "duplicate" }),
+          /unique constraint|duplicate entry/i,
+        );
+        const item = {
+          tenant_id: "primary",
+          order_id: "order",
+          product_id: "product",
+          site_allowance: 1,
+        };
+        await db("bundle_order_items").insert(item);
+        await assert.rejects(
+          db("bundle_order_items").insert({ ...item, product_id: "foreign" }),
+          /foreign key constraint/i,
+        );
+        await assert.rejects(
+          db("bundle_order_items").insert(item),
+          /unique constraint|duplicate entry/i,
+        );
+        await assert.rejects(down(), /Restore a backup/);
+        await reset(db);
+        assert.deepEqual(await db("bundle_orders"), []);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
 
 test(
   "real MySQL migration preserves Unicode, case-sensitive provider IDs, constraints and rerun state",
@@ -320,6 +473,8 @@ test(
         { name: "020_strong_reauthentication" },
         { name: "021_auth_capabilities" },
         { name: "022_plan_catalog_fields" },
+        { name: "023_licensing_commerce_growth" },
+        { name: "024_bundle_offers" },
       ]);
     } finally {
       try {
@@ -373,6 +528,7 @@ test("migration002 upgrades existing products without changing original migratio
       "021_auth_capabilities",
       "022_plan_catalog_fields",
       "023_licensing_commerce_growth",
+      "024_bundle_offers",
     ]);
     assert.equal(
       (await db("products").where({ id: "legacy" }).first()).plugin_basename,

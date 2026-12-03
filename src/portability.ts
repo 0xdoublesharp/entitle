@@ -42,7 +42,9 @@ import {
   MAX_NATIVE_ARTIFACT_BYTES,
   type ArtifactStore,
 } from "./storage.ts";
-import { frameworks, validateFrameworkConfig } from "./frameworks.ts";
+import { frameworks, validateFrameworkConfig, type Framework } from "./frameworks.ts";
+import { bundleProductIdsSchema, bundleRulesSchema, validateBundleRules } from "./bundle-offers.ts";
+import { LIFETIME_PAID_THROUGH } from "./licensing.ts";
 
 const uuid = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const identifier = z
@@ -78,6 +80,8 @@ const planCatalog = {
   billing_interval: z.string().max(20).nullable().optional(),
   archived_at: number.nullable().optional(),
 };
+const currency = z.string().regex(/^[a-z]{3}$/);
+const allowance = number.min(1).max(100000);
 const shapes = {
   products: z
     .object({
@@ -102,6 +106,28 @@ const shapes = {
       ...planCatalog,
     })
     .strict(),
+  bundle_collections: z.object({
+    ...own,
+    id: uuid,
+    name: z.string().min(1).max(150),
+    product_ids: text,
+    revision: number.positive(),
+    updated_at: number,
+  }).strict(),
+  bundle_offers: z.object({
+    ...own,
+    id: uuid,
+    slug,
+    name: z.string().min(1).max(150),
+    description: z.string().max(2000),
+    status: z.enum(["draft", "published", "archived"]),
+    stripe_price_id: identifier,
+    unit_amount: number.min(1).max(99999999),
+    currency,
+    rules: text,
+    revision: number.positive(),
+    updated_at: number,
+  }).strict(),
   customers: z
     .object({
       ...own,
@@ -136,6 +162,37 @@ const shapes = {
       lock_version: number,
     })
     .strict(),
+  bundle_orders: z.object({
+    ...own,
+    id: uuid,
+    offer_id: uuid,
+    offer_name: z.string().min(1).max(150),
+    customer_id: uuid,
+    request_id: uuid,
+    request_hash: checksum,
+    stripe_price_id: identifier,
+    unit_amount: number.min(1).max(99999999),
+    currency,
+    stripe_customer_id: identifier.nullable(),
+    stripe_account_id: identifier.nullable(),
+    stripe_live_mode: flag,
+    status: z.enum(["pending", "fulfilled", "expired", "failed", "refunded"]),
+    stripe_session_id: identifier.nullable(),
+    stripe_payment_intent_id: identifier.nullable(),
+    attempt_started_at: number.nullable(),
+    attempt_params: z.null(),
+    lease_owner: z.null(),
+    lease_until: z.literal(0),
+    created_at: number,
+    updated_at: number,
+  }).strict(),
+  bundle_order_items: z.object({
+    tenant_id: own.tenant_id,
+    order_id: uuid,
+    product_id: uuid,
+    site_allowance: allowance,
+    license_id: uuid.nullable(),
+  }).strict(),
   grants: z
     .object({
       ...own,
@@ -214,7 +271,7 @@ const shapes = {
     .object({
       tenant_id: own.tenant_id,
       invoice_id: identifier,
-      currency: z.string().regex(/^[a-z]{3}$/),
+      currency,
       paid_minor: number,
       refunded_minor: number,
     })
@@ -255,6 +312,15 @@ const shapes = {
 type Table = keyof typeof shapes;
 type Row = Record<string, string | number | null>;
 const tableNames = Object.keys(shapes) as Table[];
+function tableKeys(table: Table): string[] {
+  switch (table) {
+    case "account_closures": return ["customer_id"];
+    case "download_metrics": return ["release_id", "day"];
+    case "invoice_metrics": return ["invoice_id"];
+    case "bundle_order_items": return ["order_id", "product_id"];
+    default: return ["id"];
+  }
+}
 const tenantShape = z
   .object({
     id: own.tenant_id,
@@ -288,7 +354,10 @@ const schema = z
     tables: z
       .object(
         Object.fromEntries(
-          tableNames.map((name) => [name, z.array(shapes[name]).max(100000)]),
+          tableNames.map((name) => {
+            const entries = z.array(shapes[name]).max(100000);
+            return [name, name.startsWith("bundle_") ? entries.default([]) : entries];
+          }),
         ),
       )
       .strict(),
@@ -478,15 +547,7 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
     sets[table] = new Map();
     for (const row of rows) {
       valid(row.tenant_id === manifest.tenant.id);
-      const id = JSON.stringify(
-        table === "account_closures"
-          ? [row.customer_id]
-          : table === "download_metrics"
-            ? [row.release_id, row.day]
-            : table === "invoice_metrics"
-              ? [row.invoice_id]
-              : [row.id],
-      );
+      const id = JSON.stringify(tableKeys(table).map((key) => row[key]));
       valid(!sets[table].has(id));
       sets[table].set(id, row);
       count++;
@@ -502,6 +563,73 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
     );
   for (const row of manifest.tables.plans)
     valid(find("products", row.product_id));
+  const catalog = {
+    products: new Map(manifest.tables.products.map((row) => [
+      String(row.id), { id: String(row.id), name: String(row.name), framework: row.framework as Framework },
+    ])),
+    collections: new Map<string, string[]>(),
+  };
+  for (const collection of manifest.tables.bundle_collections) {
+    const products = bundleProductIdsSchema.safeParse(JSON.parse(String(collection.product_ids)));
+    valid(products.success && products.data.every((id) => catalog.products.has(id)));
+    catalog.collections.set(String(collection.id), products.data);
+  }
+  const bundlePrices = new Set(manifest.tables.plans.map((row) => row.stripe_price_id));
+  const offerSlugs = new Set<string>();
+  for (const offer of manifest.tables.bundle_offers) {
+    const offerSlug = String(offer.slug);
+    valid(!bundlePrices.has(offer.stripe_price_id) && !offerSlugs.has(offerSlug));
+    bundlePrices.add(offer.stripe_price_id);
+    offerSlugs.add(offerSlug);
+    const rules = bundleRulesSchema.safeParse(JSON.parse(String(offer.rules)));
+    valid(rules.success);
+    validateBundleRules(rules.data, catalog, offer.status === "published");
+  }
+  const orderRequests = new Set<string>();
+  const orderSessions = new Set<string>();
+  const orderIntents = new Set<string>();
+  for (const order of manifest.tables.bundle_orders) {
+    const customer = find("customers", order.customer_id);
+    valid(customer && find("bundle_offers", order.offer_id));
+    valid(order.status !== "pending");
+    valid(order.stripe_customer_id === null || order.stripe_customer_id === customer.stripe_id);
+    valid(order.stripe_account_id === null || order.stripe_account_id === manifest.tenant.stripe_account_id);
+    const request = JSON.stringify([order.customer_id, order.request_id]);
+    valid(!orderRequests.has(request));
+    orderRequests.add(request);
+    if (typeof order.stripe_session_id === "string") {
+      valid(!orderSessions.has(order.stripe_session_id));
+      orderSessions.add(order.stripe_session_id);
+    }
+    if (typeof order.stripe_payment_intent_id === "string") {
+      valid(order.stripe_session_id !== null && !orderIntents.has(order.stripe_payment_intent_id));
+      orderIntents.add(order.stripe_payment_intent_id);
+    }
+    if (order.status === "fulfilled" || order.status === "refunded")
+      valid(order.stripe_payment_intent_id !== null);
+  }
+  const bundleLicenses = new Set<string>();
+  const items = Map.groupBy(manifest.tables.bundle_order_items, (item) => item.order_id);
+  for (const [orderId, selection] of items) {
+    const order = find("bundle_orders", orderId);
+    valid(order && selection.length <= 50);
+    const issued = selection.filter((item) => item.license_id !== null);
+    const includesLicenses = order.status === "fulfilled" ||
+      (order.status === "refunded" && issued.length > 0);
+    valid(issued.length === (includesLicenses ? selection.length : 0));
+    for (const item of selection) {
+      valid(find("products", item.product_id));
+      if (typeof item.license_id !== "string") continue;
+      const license = find("licenses", item.license_id);
+      valid(
+        license && !bundleLicenses.has(item.license_id) &&
+        license.customer_id === order.customer_id && license.product_id === item.product_id &&
+        license.provenance === "paid" && license.site_allowance === item.site_allowance,
+      );
+      bundleLicenses.add(item.license_id);
+    }
+  }
+  valid(items.size === manifest.tables.bundle_orders.length);
   const oneTimePayments = new Set<string>();
   for (const row of manifest.tables.licenses) {
     valid(
@@ -511,7 +639,7 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
       row.issued_at !== null && row.issued_by !== null &&
       row.complimentary_request_id !== null && row.complimentary_request_hash !== null;
     if (typeof row.one_time_payment_id === "string") {
-      valid(!oneTimePayments.has(row.one_time_payment_id));
+      valid(!oneTimePayments.has(row.one_time_payment_id) && !orderSessions.has(row.one_time_payment_id));
       oneTimePayments.add(row.one_time_payment_id);
     }
     if (row.provenance === "complimentary")
@@ -525,6 +653,13 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
           row.expires_at !== null &&
           hasComplimentaryIssuance &&
           row.issued_at! < row.expires_at!,
+      );
+    else if (bundleLicenses.has(String(row.id)))
+      valid(
+        row.plan_id === null && row.subscription_id === null && row.one_time_payment_id === null &&
+        row.paid_through === LIFETIME_PAID_THROUGH && row.billing_status === "lifetime" &&
+        row.expires_at === null && row.complimentary_request_id === null &&
+        row.complimentary_request_hash === null && row.issued_by === null && row.issued_at === null,
       );
     else
       valid(
@@ -897,6 +1032,15 @@ export class Portability {
             "closure_reconciliation_pending",
             "An operator must finish the pending customer closure privacy review before exporting this tenant.",
           );
+          const pendingBundle = await tx("bundle_orders")
+            .where({ tenant_id: tenantId, status: "pending" })
+            .andWhere((query) => query
+              .whereNotNull("attempt_started_at").orWhereNotNull("stripe_session_id"))
+            .first("id");
+          check(
+            !pendingBundle, 409, "bundle_checkout_pending",
+            "Reconcile all attempted bundle checkouts before transferring the workspace.",
+          );
           const selected = Object.keys(tenantShape.shape),
             source = Object.fromEntries(
               selected.map((name) => [name, tenant[name]]),
@@ -917,14 +1061,7 @@ export class Portability {
           for (const table of tableNames) {
             checkpoint();
             rows[table] = [];
-            const keys =
-              table === "account_closures"
-                ? ["customer_id"]
-                : table === "download_metrics"
-                  ? ["release_id", "day"]
-                  : table === "invoice_metrics"
-                    ? ["invoice_id"]
-                    : ["id"];
+            const keys = tableKeys(table);
             let columns = Object.keys(shapes[table].shape);
             if (table === "plans") {
               // Catalog columns are optional in version 1 bundles and may not
@@ -961,6 +1098,12 @@ export class Portability {
               }
               const page = await query;
               for (const row of page) {
+                if (table === "bundle_orders") {
+                  if (row.status === "pending") row.status = "failed";
+                  row.attempt_params = null;
+                  row.lease_owner = null;
+                  row.lease_until = 0;
+                }
                 metadataBytes += Buffer.byteLength(JSON.stringify(row)) + 1;
                 totalRows++;
                 check(
@@ -1298,7 +1441,7 @@ async function fresh(tx: Tx) {
     );
 }
 const marker = (account: string) => `primary:portability:${hash(account)}`;
-function subscriptionIds(licenses: Row[], work: Row[], closures: Row[]) {
+function subscriptionIds(licenses: Row[], orders: Row[], work: Row[], closures: Row[]) {
   const billingTarget = (row: Row) => row.one_time_payment_id
     ? `one_time:${row.one_time_payment_id}`
     : row.subscription_id;
@@ -1312,6 +1455,14 @@ function subscriptionIds(licenses: Row[], work: Row[], closures: Row[]) {
       .filter((row) => closedCustomers.has(row.customer_id))
       .map(billingTarget),
   );
+  const orderTargets: string[] = [];
+  for (const order of orders) {
+    if (typeof order.stripe_session_id !== "string") continue;
+    const target = `one_time:${order.stripe_session_id}`;
+    if (closedCustomers.has(order.customer_id)) closedSubscriptions.add(target);
+    else if (order.status === "fulfilled")
+      orderTargets.push(target);
+  }
   return [
     ...new Set([
       ...licenses
@@ -1321,6 +1472,7 @@ function subscriptionIds(licenses: Row[], work: Row[], closures: Row[]) {
             !closedCustomers.has(row.customer_id),
         )
         .map(billingTarget),
+      ...orderTargets,
       ...work
         .filter((row) => row.kind === "reconcile" && row.payload !== "")
         .map((row) => JSON.parse(String(row.payload)).subscriptionId as string),
@@ -1569,6 +1721,9 @@ export async function importPortability(
             row.lease_owner = null;
             row.lease_until = 0;
           }
+          // Destination credentials are verified against the merchant in the
+          // manifest. Its Checkout requests use direct account scope.
+          if (table === "bundle_orders") row.stripe_account_id = null;
           await tx(table).insert(row);
         }
       await tx("locks").insert({
@@ -1582,6 +1737,7 @@ export async function importPortability(
       requiresReconciliation: true,
       subscriptionIds: subscriptionIds(
         manifest.tables.licenses,
+        manifest.tables.bundle_orders,
         manifest.tables.work,
         manifest.tables.account_closures,
       ),
@@ -1644,8 +1800,9 @@ export async function completePortabilityImport(options: {
   const closures = await options
     .db("account_closures")
     .where({ tenant_id: "primary", status: "completed" });
+  const orders = await options.db("bundle_orders").where({ tenant_id: "primary" });
   await options.reconcile({
-    subscriptionIds: subscriptionIds(licenses, work, closures),
+    subscriptionIds: subscriptionIds(licenses, orders, work, closures),
     pendingEventIds: events.map((row) => row.id).sort(),
   });
   await options.db.transaction(async (tx) => {

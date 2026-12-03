@@ -659,6 +659,32 @@ interface ClosureRow {
   completed_at: number | null;
 }
 
+interface CustomerBundleOrder {
+  id: string;
+  offer_name: string;
+  unit_amount: number | string;
+  currency: string;
+  status: string;
+  stripe_session_id: string | null;
+  stripe_payment_intent_id: string | null;
+  attempt_started_at: number | string | null;
+  created_at: number | string;
+}
+function bundleReferences(orders: CustomerBundleOrder[]): string[] {
+  return orders.flatMap((order) => [
+    order.id,
+    ...(order.stripe_session_id ? [order.stripe_session_id, `one_time:${order.stripe_session_id}`] : []),
+    ...(order.stripe_payment_intent_id ? [order.stripe_payment_intent_id] : []),
+  ]);
+}
+function bundleInvoices(orders: CustomerBundleOrder[]): string[] {
+  return orders.flatMap((order) => order.stripe_payment_intent_id ?? []);
+}
+function bundleCanStillSettle(order: CustomerBundleOrder): boolean {
+  return order.status === "pending" &&
+    (order.stripe_session_id !== null || order.attempt_started_at !== null);
+}
+
 /** Match only a canonical Stripe customer ID, never arbitrary event metadata. */
 export async function completedCustomerClosure(
   db: DB | Tx,
@@ -997,6 +1023,18 @@ export class CustomerAccounts {
   private scope(customerId: string) {
     return { tenant_id: this.auth.tenant.id, customer_id: customerId };
   }
+  private bundleOrders(tx: Tx, customerId: string) {
+    return tx<CustomerBundleOrder>("bundle_orders").where(this.scope(customerId))
+      .select("id", "offer_name", "unit_amount", "currency", "status",
+        "stripe_session_id", "stripe_payment_intent_id", "attempt_started_at", "created_at");
+  }
+  private async redactBundleCheckouts(tx: Tx, customerId: string) {
+    const orders = tx("bundle_orders").where(this.scope(customerId));
+    // The checkout worker uses the same billing lock before recording an attempt.
+    await orders.clone().where({ status: "pending" }).whereNull("attempt_started_at")
+      .whereNull("stripe_session_id").update({ status: "failed", updated_at: Date.now() });
+    await orders.update({ stripe_customer_id: null, attempt_params: null, lease_owner: null, lease_until: 0 });
+  }
   private result(row: ClosureRow) {
     return {
       id: row.id,
@@ -1052,11 +1090,18 @@ export class CustomerAccounts {
           "active",
           "exempt",
         );
+      const orders = await this.bundleOrders(tx, customer.id);
+      const selections = Map.groupBy(
+        await tx("bundle_order_items").where({ tenant_id: this.auth.tenant.id })
+          .whereIn("order_id", tx("bundle_orders").where(this.scope(customer.id)).select("id"))
+          .select("order_id", "product_id", "site_allowance", "license_id"),
+        (item) => item.order_id as string,
+      );
       const invoices = await tx("invoice_metrics")
         .where({ tenant_id: this.auth.tenant.id })
         .whereIn(
           "invoice_id",
-          grants.map((row) => row.invoice_id as string),
+          [...grants.map((row) => row.invoice_id as string), ...bundleInvoices(orders)],
         )
         .select("invoice_id", "currency", "paid_minor", "refunded_minor");
       await audit(
@@ -1076,6 +1121,21 @@ export class CustomerAccounts {
         grants,
         installations,
         invoices,
+        bundleOrders: orders.map((order) => ({
+          id: order.id,
+          name: order.offer_name,
+          status: order.status,
+          unitAmount: Number(order.unit_amount),
+          currency: order.currency,
+          stripeSessionId: order.stripe_session_id,
+          stripePaymentIntentId: order.stripe_payment_intent_id,
+          createdAt: Number(order.created_at),
+          items: (selections.get(order.id) ?? []).map((item) => ({
+            productId: item.product_id as string,
+            siteAllowance: Number(item.site_allowance),
+            licenseId: item.license_id as string | null,
+          })),
+        })),
       };
     });
   }
@@ -1178,6 +1238,9 @@ export class CustomerAccounts {
           "license_id",
           licenses.map((l) => l.id),
         );
+      const orders = await this.bundleOrders(tx, customerId);
+      check(!orders.some(bundleCanStillSettle), 409, "closure_record_unresolved",
+        "Resolve pending bundle payments before redaction.");
       const references = new Set([
         customer.id,
         customer.email,
@@ -1185,6 +1248,7 @@ export class CustomerAccounts {
           l.subscription_id ? [l.id, l.subscription_id] : [l.id],
         ),
         ...grants.map((g) => g.invoice_id as string),
+        ...bundleReferences(orders),
       ]);
       if (customer.stripe_id) references.add(customer.stripe_id);
       const matcher = await this.referenceMatcher(
@@ -1318,7 +1382,7 @@ export class CustomerAccounts {
         .where({ tenant_id: tenant })
         .whereIn(
           "invoice_id",
-          grants.map((g) => g.invoice_id as string),
+          [...grants.map((g) => g.invoice_id as string), ...bundleInvoices(orders)],
         )
         .select("invoice_id", "currency", "paid_minor", "refunded_minor");
       await tx("account_privacy_receipts").insert({
@@ -1349,6 +1413,7 @@ export class CustomerAccounts {
       await tx("customers")
         .where({ tenant_id: tenant, id: customerId })
         .update({ stripe_id: null });
+      await this.redactBundleCheckouts(tx, customerId);
       await audit(tx, customerId, "customer.closure.reconciled", tenant, {
         requestId,
         receiptId,
@@ -1509,7 +1574,11 @@ export class CustomerAccounts {
       audit_events: [],
       outbound_events: [],
       outbound_deliveries: [],
+      bundle_orders: [],
     };
+    const orders = await this.bundleOrders(tx, customerId);
+    blockerRecords.bundle_orders = orders.filter(bundleCanStillSettle).map((order) => order.id);
+    if (blockerRecords.bundle_orders.length) blockers.push("pending_bundle_payment");
     blockerRecords.customers = customer.stripe_id ? [customerId] : [];
     blockerRecords.licenses = licenses
       .filter(
@@ -1563,6 +1632,7 @@ export class CustomerAccounts {
       ),
       ...grants.map((g) => g.invoice_id as string),
       ...ownedInstallations.map((i) => i.id as string),
+      ...bundleReferences(orders),
     ]);
     if (customer.stripe_id) references.add(customer.stripe_id);
     const matcher = await this.referenceMatcher(
@@ -1790,6 +1860,7 @@ export class CustomerAccounts {
       await tx("login_tokens").where(scope).delete();
       await tx("sessions").where(scope).delete();
       await tx("licenses").where(scope).update({ internal_note: null });
+      await this.redactBundleCheckouts(tx, customerId);
       await tx("customers")
         .where({ tenant_id: tenant, id: customerId })
         .update({
