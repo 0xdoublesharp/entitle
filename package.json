@@ -55,7 +55,7 @@
     "better-sqlite3": "13.0.3",
     "eslint": "10.13.0",
     "fast-check": "4.10.2",
-    "fast-xml-parser": "5.11.2",
+    "fast-xml-parser": "5.12.1",
     "fastify": "5.12.7",
     "happy-dom": "21.0.4",
     "ioredis": "6.0.0",
