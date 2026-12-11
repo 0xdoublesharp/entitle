@@ -95,6 +95,7 @@ examples/wordpress/tests/client-test.php
 examples/wordpress/tests/wordpress-hook-test.php
 package.json
 packages/shared/app-path.ts
+packages/shared/license-search.ts
 packages/shared/package.json
 packages/shared/site.ts
 packages/shared/tenant.ts

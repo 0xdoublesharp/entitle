@@ -55,7 +55,7 @@ export const licenseManagementRoutes: FastifyPluginAsync<{
   });
 
   app.patch("/licenses/:id", { config: apiLimit(30) }, async (req) => {
-    const { db, tenant } = context(req);
+    const { db, tenant, licensing } = context(req);
     const { id } = licenseParams.parse(req.params);
     const header = req.headers.authorization;
     const key =
@@ -74,6 +74,7 @@ export const licenseManagementRoutes: FastifyPluginAsync<{
       id,
       licenseUpdateSchema.parse(req.body),
       actor,
+      licensing.exemptSuffixes,
     );
   });
 

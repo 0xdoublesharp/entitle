@@ -932,7 +932,7 @@ test("public catalog requires an explicit tenant namespace and platform info exp
     tenant: { slug: "primary", name: "Primary" },
     products: [],
     offers: [],
-    billingAvailable: true,
+    billingAvailable: false,
     allowPromotionCodes: false,
   });
   for (const url of [

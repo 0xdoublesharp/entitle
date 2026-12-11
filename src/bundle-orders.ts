@@ -475,16 +475,18 @@ export async function openBundleCheckout(
 export async function bundleSessionIds(source: StripeBilling): Promise<string[]> {
   const tenantId = source.tenant.id;
   const now = Date.now();
+  const merchant = {
+    tenant_id: tenantId, stripe_account_id: checkoutAccount(source),
+    stripe_live_mode: Number(source.config.stripeLiveMode === true),
+  };
   const sessions = await source.db<BundleOrder>("bundle_orders")
-    .where({ tenant_id: tenantId })
+    .where(merchant)
     .whereIn("status", ["pending", "fulfilled"])
+    .whereNotNull("stripe_customer_id")
     .whereNotNull("stripe_session_id")
     .pluck<string[]>("stripe_session_id");
   const unresolved = await source.db<BundleOrder>("bundle_orders")
-    .where({
-      tenant_id: tenantId, status: "pending",
-      stripe_account_id: checkoutAccount(source), stripe_live_mode: Number(source.config.stripeLiveMode === true),
-    })
+    .where({ ...merchant, status: "pending" })
     .whereNull("stripe_session_id")
     .whereNull("stripe_payment_intent_id")
     .whereNotNull("attempt_started_at")

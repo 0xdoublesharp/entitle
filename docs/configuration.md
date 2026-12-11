@@ -113,6 +113,11 @@ worker ownership between processes.
 | `ENTITLE_DATA_DIR`     | Required by Compose interpolation     | Absolute host persistent directory; Compose mounts its `app` subdirectory. A Compose setting, not a `loadConfig` variable.     |
 | `ENTITLE_MEMORY_LIMIT` | `768m`                                | Compose application container memory limit; reserve enough for Node/database overhead as well as configured transfer buffers. |
 
+For MySQL accounts using `caching_sha2_password`, use verified TLS or supply the
+server's trusted PEM public key as a URL-encoded `serverPublicKey` query parameter
+in `DATABASE_URL`. The [local database example](testing.md#real-integration-fixtures)
+shows how to read the key from a fixture you control.
+
 Both Docker Compose layouts use `DATA_DIR=/data`, `WORK_DIR=/data/work` and
 `WEB_DIR=/app/web`, and bind only `${ENTITLE_DATA_DIR}/app` to `/data`. Create
 that directory owned by UID/GID 1000 before the first start. Inspect

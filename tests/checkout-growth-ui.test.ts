@@ -79,6 +79,14 @@ const submit = async (selector: string) => {
   );
   await flush();
 };
+const pressKey = (selector: string, key: string) =>
+  element(selector).dispatchEvent(
+    new dom.KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event,
+  );
 
 test("lifetime plans show a one-time price and no recurring renewal", () => {
   const plan = {
@@ -134,7 +142,7 @@ const license = (overrides: Partial<License>): License => ({
 const session: CheckoutSession = {
   currency: "usd",
   status: { type: "open" },
-  canConfirm: false,
+  canConfirm: true,
   total: { total: { amount: "$299.00", minorUnitsAmount: 29900 } },
 };
 const checkoutLoader: CheckoutLoader = async () => ({
@@ -158,6 +166,7 @@ const mountBuyer = async (
     offers: unknown[];
     standaloneProducts?: unknown[];
     guest?: boolean;
+    onAccount?: () => Response | Promise<Response> | undefined;
     checkout?: (body: Record<string, unknown>) => Response | undefined;
   },
 ) => {
@@ -165,13 +174,18 @@ const mountBuyer = async (
   const checkouts: unknown[] = [];
   const fetcher: typeof fetch = async (url, init) => {
     switch (String(url).split("/").pop()) {
-      case "me":
+      case "me": {
         if (bundleOptions?.guest) return Response.json({}, { status: 401 });
+        const account = bundleOptions?.onAccount?.();
+        if (account) return account;
         return Response.json({
           customer: { id: "buyer", email: "buyer@example.test" },
           csrfToken: "buyer-csrf",
           licenses,
         });
+      }
+      case "notifications":
+        return Response.json({}, { status: 401 });
       case "catalog":
         return Response.json({
           products: bundleOptions?.standaloneProducts ?? products,
@@ -220,6 +234,138 @@ const chooseBundleProduct = async (id: string) => {
   element<HTMLInputElement>(`input[name="bundle-product"][value="${id}"]`).click();
   await flush();
 };
+
+test("checkout keeps the reviewed purchase email while refreshing a signed-in buyer", async () => {
+  const checkouts = await mountBuyer("", [], false, { offers: [bundleOffer] });
+  await input("#checkout-email", "gift@example.test");
+  await submit(".checkout-form");
+  await click("Refresh licenses");
+  assert.equal(
+    element<HTMLInputElement>("#checkout-email").value,
+    "gift@example.test",
+  );
+  assert.match(element(".order-summary").textContent!, /gift@example.test/);
+  await click("Cancel checkout");
+  assert.equal(
+    element<HTMLInputElement>("#bundle-checkout-email").value,
+    "buyer@example.test",
+  );
+  assert.equal(
+    element<HTMLInputElement>("#bundle-checkout-email").readOnly,
+    true,
+  );
+  await chooseBundleProduct("roadrunner");
+  await chooseBundleProduct("publisher-plugin");
+  await submit(".bundle-checkout-form");
+  assert.partialDeepStrictEqual(checkouts[1], { email: "buyer@example.test" });
+});
+
+test("renewal uses the license holder's email even after editing an ordinary purchase", async () => {
+  const checkouts = await mountBuyer("", [license({})]);
+  await input("#checkout-email", "gift@example.test");
+  await click("Renew license");
+  assert.equal(
+    element<HTMLInputElement>("#checkout-email").value,
+    "buyer@example.test",
+  );
+  assert.equal(element<HTMLInputElement>("#checkout-email").readOnly, true);
+  await submit(".checkout-form");
+  assert.partialDeepStrictEqual(checkouts[0], {
+    email: "buyer@example.test",
+    renewLicenseId: "l-renew",
+  });
+  await click("Cancel checkout");
+  await click("Cancel renewal");
+  assert.equal(
+    element<HTMLInputElement>("#checkout-email").value,
+    "gift@example.test",
+  );
+});
+
+test("account expiry from privacy or refresh clears the payment form and both purchase emails", async () => {
+  for (const source of ["privacy", "refresh"]) {
+    let expired = false;
+    await mountBuyer("", [], false, {
+      offers: [bundleOffer],
+      onAccount: () =>
+        expired ? Response.json({}, { status: 401 }) : undefined,
+    });
+    await submit(".checkout-form");
+    assert.ok(element(".payment-form"));
+    expired = true;
+    if (source === "privacy") {
+      const panel = element<HTMLDetailsElement>(".account-privacy");
+      panel.open = true;
+      panel.dispatchEvent(new Event("toggle"));
+      await flush();
+    } else await click("Refresh licenses");
+    assert.ok(element("#login-email"));
+    assert.ok(!dom.document.querySelector(".payment-panel"));
+    assert.equal(element<HTMLInputElement>("#checkout-email").value, "");
+    assert.equal(element<HTMLInputElement>("#bundle-checkout-email").value, "");
+    app!.unmount();
+    app = undefined;
+  }
+});
+
+test("a pending account refresh blocks payment and cannot restore an expired buyer", async () => {
+  const refresh = Promise.withResolvers<Response>();
+  let refreshing = false;
+  await mountBuyer("", [], false, {
+    offers: [],
+    onAccount: () => (refreshing ? refresh.promise : undefined),
+  });
+  await submit(".checkout-form");
+  const pay = element<HTMLButtonElement>('.payment-form button[type="submit"]');
+  assert.equal(pay.disabled, false);
+  refreshing = true;
+  await click("Refresh licenses");
+  assert.equal(pay.disabled, true);
+  await submit(".payment-form");
+  assert.ok(!dom.document.querySelector(".payment-result"));
+  const panel = element<HTMLDetailsElement>(".account-privacy");
+  panel.open = true;
+  panel.dispatchEvent(new Event("toggle"));
+  await flush();
+  assert.ok(element("#login-email"));
+  refresh.resolve(
+    Response.json({
+      customer: { id: "buyer", email: "buyer@example.test" },
+      csrfToken: "buyer-csrf",
+      licenses: [],
+    }),
+  );
+  await flush();
+  assert.ok(element("#login-email"));
+  assert.equal(element<HTMLInputElement>("#checkout-email").value, "");
+});
+
+test("archived plans and bundles leave the storefront when checkout reports their removal", async () => {
+  const options = {
+    offers: [bundleOffer],
+    standaloneProducts: products,
+    checkout: () => {
+      const code = options.offers.length ? "not_found" : "plan_archived";
+      if (code === "not_found") options.offers = [];
+      else options.standaloneProducts = products.slice(1);
+      return Response.json(
+        { error: { code, message: "This offer is no longer available." } },
+        { status: code === "not_found" ? 404 : 409 },
+      );
+    },
+  };
+  await mountBuyer("", [], false, options);
+  await chooseBundleProduct("roadrunner");
+  await chooseBundleProduct("publisher-plugin");
+  await submit(".bundle-checkout-form");
+  assert.ok(!dom.document.querySelector(".bundle-checkout-form"));
+  await submit(".checkout-form");
+  assert.ok(!dom.document.querySelector('input[value="default-plan"]'));
+  assert.equal(
+    element<HTMLInputElement>('input[name="plan"]:checked').value,
+    "plugin-annual",
+  );
+});
 
 test("bundle checkout enforces group limits and retries the same reviewed selection", async () => {
   let attempts = 0;
@@ -320,6 +466,8 @@ test("bundle-only storefronts preserve picks through search and start a new requ
   assert.match(element("#bundle-selection-status").textContent!, /1 of 2 selected/);
   await input(search, "starship");
   await chooseBundleProduct("starship");
+  assert.equal(pressKey(search, "Enter"), false, "Search must not submit a checkout");
+  assert.equal(pressKey(search, "Escape"), true);
   await submit(".bundle-checkout-form");
   await submit(".bundle-checkout-form");
   await submit(".bundle-checkout-form");
@@ -418,8 +566,11 @@ test("seller creates a reusable bundle collection and publishes a priced offer",
   await click("Cancel");
   await click("New collection");
   await input("#bundle-collection-name", "Core products");
+  await click("New offer");
+  assert.equal(element<HTMLInputElement>("#bundle-collection-name").value, "Core products");
   const collectionSearch = '.bundle-collection-form input[type="search"]';
   await input(collectionSearch, "no match");
+  assert.equal(pressKey(collectionSearch, "Enter"), false, "Search must not save a collection");
   assert.match(element(".bundle-collection-form").textContent!, /No matches/);
   await input(collectionSearch, "product");
   element<HTMLInputElement>('[name="collection-products"][value="p-other"]').click();
@@ -439,6 +590,8 @@ test("seller creates a reusable bundle collection and publishes a priced offer",
   await input("#bundle-slug", "echo-starter");
   await input("#bundle-description", "Two products to get started.");
   await input("#bundle-price", "price_starter_pack");
+  await click("Edit Starter products");
+  assert.equal(element<HTMLInputElement>("#bundle-price").value, "price_starter_pack");
   await input("#bundle-pick-count", "2");
   await input("#bundle-allowance", "2");
   element<HTMLInputElement>('[name="offer-products"][value="p-plugin"]').click();
@@ -448,10 +601,14 @@ test("seller creates a reusable bundle collection and publishes a priced offer",
   element<HTMLInputElement>('[name="offer-collections"][value="col-games"]').click();
   await flush();
   assert.match(element(".bundle-eligibility-preview").textContent!, /2 eligible products.*Other product.*Publisher plugin/s);
-  await click("Save draft");
+  // The browser activates the first submit button for Enter in a text field.
+  element<HTMLButtonElement>('.bundle-offer-form button[type="submit"]').click();
+  await flush();
   assert.match(element(".bundle-seller-list").textContent!, /Draft/);
   assert.equal(dom.document.querySelector(".bundle-share-link"), null);
   await click("Edit Starter Pack");
+  await click("Archive");
+  assert.equal(element<HTMLInputElement>("#bundle-name").value, "Starter Pack");
   await click("Publish offer");
   assert.deepEqual(published, {
     id: "offer-starter", expectedRevision: 1,
@@ -506,6 +663,11 @@ test("seller creates a reusable bundle collection and publishes a priced offer",
   assert.equal(element<HTMLInputElement>("#bundle-pick-count").value, "2");
   await click("Save draft");
   assert.match(element(".bundle-seller-list").textContent!, /Draft/);
+  await click("Edit Starter Pack");
+  await input("#bundle-name", "Unsubmitted change");
+  await click("Discard changes and reload");
+  assert.ok(!dom.document.querySelector(".bundle-offer-form"));
+  assert.match(element(".bundle-seller-list").textContent!, /Starter Pack/);
   await click("New offer");
   assert.equal(dom.document.querySelector('#bundle-prices [value="price_starter_pack"]'), null);
 });

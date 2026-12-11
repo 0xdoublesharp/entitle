@@ -18,6 +18,7 @@ import {
 import {
   workerTurn,
   withWorkerTurn,
+  stripeApiVersion,
   stripeWorkerHttpClient,
   type WorkerTurn,
   type WorkerFact,
@@ -213,7 +214,7 @@ export class PlatformBilling {
       "Stripe billing is not configured.",
     );
     return (this.client ??= new Stripe(this.config.stripeSecret, {
-      apiVersion: "2026-09-30.endive",
+      apiVersion: stripeApiVersion,
       maxNetworkRetries: 2,
       timeout: 20000,
       httpClient: stripeWorkerHttpClient(),

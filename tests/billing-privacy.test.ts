@@ -536,6 +536,15 @@ test("completed scoped subscription reconciliation skips provider reads for dele
     ),
     false,
   );
+  await f.db("account_closures").update({ status: "completed" });
+  await f.db("licenses").where({ id: "license" }).update({
+    subscription_id: null, one_time_payment_id: "cs_closed", billing_status: "lifetime",
+  });
+  const payment = "one_time:cs_closed";
+  await billing.reconcile(payment);
+  await billing.enqueueReconcile([payment]);
+  await billing.run(async () => null, { maxRequests: 1 });
+  assert.equal((await f.db("work").where({ kind: "reconcile" }).first()).state, "sent");
 });
 
 test("legacy attribution upgrade validates every scoped receipt atomically, never guesses missing evidence", async (t) => {

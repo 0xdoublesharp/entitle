@@ -313,6 +313,7 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
     customers: {
       retrieve: read(async () => ({ id: "cus_buyer", email: request.email })),
     },
+    subscriptions: { list: () => list([]) },
     invoicePayments: { list: read(() => list([])) },
     charges: {
       retrieve: read(async () => charge),
@@ -383,6 +384,11 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   const target = "one_time:cs_life";
   charge.amount_captured = 0;
   assert.equal((await source.snapshot(target)).grants.length, 0);
+  charge.amount_captured = 1;
+  assert.equal((await source.snapshot(target)).grants.length, 0);
+  const recovered = new Billing(db, licensing, source);
+  await assert.rejects(recovered.reconcile(target), { code: "billing_payment_incomplete" });
+  assert.equal((await db("licenses").where({ id }).first()).provenance, "complimentary");
   charge.amount_captured = 29900;
   session.amount_total = 0;
   assert.equal((await source.snapshot(target)).grants.length, 0);
@@ -423,7 +429,18 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   charge.disputed = true;
   await process(event("charge.dispute.created", "dp_life"));
   assert.equal((await db("licenses").where({ id }).first()).suspended, 1);
+  charge.amount_captured = 0;
+  await assert.rejects(recovered.reconcile(target), { code: "billing_payment_incomplete" });
+  assert.equal((await db("licenses").where({ id }).first()).suspended, 1);
+  charge.amount_captured = session.amount_total;
+  // Scheduled discovery must repair missed events for individual lifetime purchases
+  // as well as subscriptions and bundles.
+  const discovered = await source.subscriptionIds();
+  assert.deepEqual(discovered, [target]);
   disputeStatus = "won";
+  await recovered.enqueueReconcile(discovered);
+  await recovered.run((value) => source.resolveSubscription(value), { maxRequests: 8 });
+  assert.equal((await db("licenses").where({ id }).first()).suspended, 0);
   await process(event("charge.dispute.closed", "dp_life"));
   assert.equal((await db("licenses").where({ id }).first()).suspended, 0);
   charge.amount_refunded = 1000;

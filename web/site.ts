@@ -1,4 +1,5 @@
 import {
+  computed,
   createApp,
   defineComponent,
   h,
@@ -19,6 +20,7 @@ import {
 } from "./frameworks.ts";
 import type { Framework, FrameworkProduct, ReleaseAsset } from "./api.ts";
 import { type Tenant, workspaceArchived } from "../packages/shared/tenant.ts";
+import { licenseBillingLabel, matchesLicenseSearch } from "../packages/shared/license-search.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 import { site } from "../packages/shared/site.ts";
 import { saveBlob, SellerFeaturePanel, verifiedRequest } from "./features.ts";
@@ -72,6 +74,7 @@ interface SellerInstallation {
   exempt: boolean;
 }
 interface Overview {
+  bundlePriceIds?: string[];
   billingAvailable?: boolean;
   tenant: Tenant;
   sandbox?: {
@@ -222,30 +225,14 @@ const billingStatusLabel = (status: string) =>
       paused: "Paused",
     }) as Record<string, string>
   )[status] || status.replaceAll("_", " ");
-const licenseBillingLabel = (license: Overview["licenses"][number]) => {
-  if (license.provenance === "complimentary") return "No subscription";
-  const label =
-    (
-      ({
-        active: "Active",
-        canceled: "Canceled",
-        cancelled: "Canceled",
-        refunded: "Refunded",
-        trialing: "Trial",
-        trial: "Trial",
-        past_due: "Past due",
-        unpaid: "Unpaid",
-        incomplete: "Incomplete",
-        incomplete_expired: "Expired",
-        paused: "Paused",
-      }) as Record<string, string>
-    )[license.billing_status] || license.billing_status.replaceAll("_", " ");
-  return label.charAt(0).toUpperCase() + label.slice(1);
-};
+const licenseCollator = new Intl.Collator(undefined, {
+  sensitivity: "base",
+  numeric: true,
+});
 const licenseExpiry = (license: SellerLicense) =>
-  license.provenance === "complimentary"
+  (license.provenance === "complimentary"
     ? license.expires_at
-    : license.paid_through;
+    : license.paid_through) || null;
 const licenseAccessLabel = (license: SellerLicense, now: number) => {
   if (license.revoked) return "Revoked";
   if (license.suspended) return "Suspended";
@@ -492,7 +479,7 @@ export function mountSellerApp(
             installations: SellerInstallation[];
             nextCursor: string | null;
           } | null>(null);
-        const fields = ref<Record<string, string>>({
+        const initialFields = (): Record<string, string> => ({
           "seller-email": "",
           "tenant-name": "",
           "tenant-slug": "",
@@ -535,19 +522,12 @@ export function mountSellerApp(
           "edit-site-allowance": "1",
           "edit-price-id": "",
         });
+        const fields = ref(initialFields());
         let complimentaryDraft: {
           signature: string;
           requestId: string;
         } | null = null;
-        let complimentaryWorkspace = "";
-        const clearComplimentary = () => {
-          complimentaryDraft = null;
-          fields.value["complimentary-email"] = "";
-          fields.value["complimentary-note"] = "";
-          fields.value["complimentary-expiry"] = "";
-          fields.value["complimentary-allowance"] = "1";
-          fields.value["complimentary-product"] = "";
-        };
+        let draftWorkspace = "";
         let receivedEmailChange: { id: string; token: string } | null = null;
         let emailChangeExpiresAt = 0;
         const retainEmailChange = (draft: EmailChangeDraft | null) => {
@@ -615,11 +595,35 @@ export function mountSellerApp(
           api.csrfToken = platform.csrfToken;
           return api;
         };
-        const clearSession = () => {
-          activePage.value = "overview";
+        const resetDrafts = () => {
+          fields.value = initialFields();
+          draftWorkspace = selected.value;
+          complimentaryDraft = null;
+          confirmation.value = null;
+          includePaidPlan.value = false;
+          keyScopes.value = ["read", "releases:write"];
+          resetLicenseFilters();
+          licenseSort.value = "Customer";
+          licenseDescending.value = false;
           guidedSetup.value = false;
           setupProduct.value = "";
           setupStep.value = null;
+          editProduct.value = "";
+          addPlan.value = false;
+          inspected.value = null;
+          editLicenseId.value = "";
+        };
+        const selectReleaseProduct = (product: SellerProduct | undefined) => {
+          for (const key of Object.keys(fields.value)) {
+            if (key.startsWith("release-")) fields.value[key] = "";
+          }
+          fields.value["release-product"] = product?.id ?? "";
+          fields.value["release-target"] =
+            frameworkInfo[frameworkOf(product)].targets[0] || "";
+          file.value = null;
+        };
+        const clearSession = () => {
+          activePage.value = "overview";
           integrationConfirmations.value = {};
           seller.value = null;
           platform.csrfToken = "";
@@ -633,22 +637,13 @@ export function mountSellerApp(
           file.value = null;
           keys.value = [];
           prices.value = [];
-          includePaidPlan.value = false;
           secret.value = "";
-
           selected.value = "";
-          fields.value["tenant-name"] = "";
-          fields.value["tenant-slug"] = "";
+          resetDrafts();
           slugEdited.value = false;
           workspaceCreateOpen.value = false;
           signInRecipient.value = "";
-          clearComplimentary();
-          complimentaryWorkspace = "";
           privilegedPolicy.value = "hardware";
-          editProduct.value = "";
-          addPlan.value = false;
-          inspected.value = null;
-          editLicenseId.value = "";
         };
         const run = async (action: () => Promise<void>, expire = true) => {
           if (busy.value) return;
@@ -668,21 +663,7 @@ export function mountSellerApp(
           }
         };
         const dashboard = async () => {
-          if (complimentaryWorkspace !== selected.value) {
-            includePaidPlan.value = false;
-            resetLicenseFilters();
-            licenseSort.value = "Customer";
-            licenseDescending.value = false;
-            guidedSetup.value = false;
-            setupProduct.value = "";
-            setupStep.value = null;
-            clearComplimentary();
-            editProduct.value = "";
-            addPlan.value = false;
-            inspected.value = null;
-            editLicenseId.value = "";
-            complimentaryWorkspace = selected.value;
-          }
+          if (draftWorkspace !== selected.value) resetDrafts();
           panelProof.value = null;
           overview.value = null;
           recovery.value = false;
@@ -723,16 +704,16 @@ export function mountSellerApp(
             overview.value = data;
             prices.value = priceData.prices;
             localMode.value = priceData.localMode;
-            if (data.billingAvailable === false || !priceData.prices.length)
-              includePaidPlan.value = false;
             keys.value = keyData.keys;
-            fields.value["price-id"] = priceData.prices[0]?.id || "";
-            fields.value["release-product"] = data.products[0]?.id || "";
-            fields.value["release-target"] =
-              frameworkInfo[frameworkOf(data.products[0])].targets[0] || "";
+            if (!includePaidPlan.value)
+              fields.value["price-id"] = availablePrices.value[0]?.id || "";
+            else if (!availablePrices.value.some((p) => p.id === fields.value["price-id"]))
+              fields.value["price-id"] = "";
+            if (!data.products.some((p) => p.id === fields.value["release-product"]))
+              selectReleaseProduct(data.products[0]);
             fields.value["release-signature"] = "";
-            fields.value["release-min-system-version"] = "";
-            fields.value["config-product"] = data.products[0]?.slug || "";
+            if (!data.products.some((p) => p.slug === fields.value["config-product"]))
+              fields.value["config-product"] = data.products[0]?.slug || "";
             if (
               !data.products.some(
                 (p) => p.id === fields.value["complimentary-product"],
@@ -773,8 +754,11 @@ export function mountSellerApp(
             typeof value.csrfToken !== "string"
           )
             throw new Error("Invalid seller session");
-          if (seller.value && seller.value.user.id !== value.user.id)
+          if (seller.value && seller.value.user.id !== value.user.id) {
+            resetDrafts();
+            integrationConfirmations.value = {};
             retainEmailChange(null);
+          }
           seller.value = value;
           token.value = null;
           platform.csrfToken = value.csrfToken;
@@ -1008,11 +992,7 @@ export function mountSellerApp(
                     const product = overview.value!.products.find(
                       (p) => p.id === fields.value[id],
                     );
-                    fields.value["release-target"] =
-                      frameworkInfo[frameworkOf(product)].targets[0] || "";
-                    fields.value["release-signature"] = "";
-                    fields.value["release-min-system-version"] = "";
-                    file.value = null;
+                    selectReleaseProduct(product);
                   }
                 },
               },
@@ -1047,9 +1027,8 @@ export function mountSellerApp(
                     busy.value ||
                     (["complimentary-issue", "release-upload"].includes(id) &&
                       !overview.value?.products.length) ||
-                    (id === "product-edit" &&
-                      addPlan.value &&
-                      !unmappedPrices().length),
+                    (id === "product-create" && includePaidPlan.value && !availablePrices.value.length) ||
+                    (id === "product-edit" && addPlan.value && !availablePrices.value.length),
                 },
                 label,
               ),
@@ -1498,14 +1477,15 @@ export function mountSellerApp(
             },
             "It stops receiving licensed updates and frees its seat. Installed software stays available, and the customer can activate it again with their license key.",
           );
-        // A Stripe price maps to one plan per workspace, archived plans included.
-        const unmappedPrices = () =>
-          prices.value.filter(
-            (price) =>
-              !overview.value!.products.some((product) =>
-                product.plans.some((plan) => plan.stripe_price_id === price.id),
-              ),
-          );
+        // Archived plans and bundle offers also reserve their Stripe price.
+        const availablePrices = computed(() => {
+          const data = overview.value;
+          if (!data || data.billingAvailable === false) return [];
+          const claimed = new Set(data.bundlePriceIds);
+          for (const product of data.products)
+            for (const plan of product.plans) claimed.add(plan.stripe_price_id);
+          return prices.value.filter((price) => !claimed.has(price.id));
+        });
         const priceOptions = (list: Price[]) =>
           list.map((price) => ({
             value: price.id,
@@ -1866,12 +1846,7 @@ export function mountSellerApp(
             step.id === "releases" &&
             fields.value["release-product"] !== product.id
           ) {
-            file.value = null;
-            fields.value["release-signature"] = "";
-            fields.value["release-min-system-version"] = "";
-            fields.value["release-product"] = product.id;
-            fields.value["release-target"] =
-              frameworkInfo[frameworkOf(product)].targets[0] || "";
+            selectReleaseProduct(product);
           }
           if (product && step.id === "setup")
             fields.value["config-product"] = product.slug;
@@ -2219,25 +2194,11 @@ export function mountSellerApp(
           const hasLicenseFilters = Boolean(
             licenseQuery.value.trim() || activeFilterCount,
           );
+          const query = licenseQuery.value.trim().toLowerCase();
           const licenses = data.licenses
             .filter((license) => {
-              const query = licenseQuery.value.trim().toLowerCase();
               return (
-                (!query ||
-                  [
-                    license.customer_email,
-                    license.product_name,
-                    license.plan_name,
-                    license.id,
-                    license.billing_status,
-                    licenseBillingLabel(license),
-                    license.provenance === "complimentary"
-                      ? "complimentary"
-                      : "paid",
-                  ]
-                    .join(" ")
-                    .toLowerCase()
-                    .includes(query)) &&
+                (!query || matchesLicenseSearch(license, query)) &&
                 (!licenseProduct.value ||
                   license.product_id === licenseProduct.value) &&
                 (!licenseType.value ||
@@ -2259,10 +2220,7 @@ export function mountSellerApp(
               const result =
                 typeof left === "number" && typeof right === "number"
                   ? left - right
-                  : String(left).localeCompare(String(right), undefined, {
-                      sensitivity: "base",
-                      numeric: true,
-                    });
+                  : licenseCollator.compare(String(left), String(right));
               return (
                 (licenseDescending.value ? -result : result) ||
                 a.id.localeCompare(b.id)
@@ -2765,7 +2723,13 @@ export function mountSellerApp(
               form(
                 "product-create",
                 async () => {
+                  if (
+                    includePaidPlan.value &&
+                    !availablePrices.value.some((p) => p.id === fields.value["price-id"])
+                  )
+                    throw new ApiError("Choose an available Stripe price or uncheck the paid plan.");
                   await tenantApi().post("/products", {
+                    createOnly: true,
                     name: fields.value["product-name"],
                     slug: fields.value["product-slug"],
                     framework: fields.value["product-framework"],
@@ -2863,18 +2827,22 @@ export function mountSellerApp(
                         id: "include-paid-plan",
                         type: "checkbox",
                         checked: includePaidPlan.value,
-                        disabled:
-                          data.billingAvailable === false ||
-                          !prices.value.length,
+                        disabled: !includePaidPlan.value && !availablePrices.value.length,
                         onChange: (event: Event) => {
                           includePaidPlan.value = (
                             event.target as HTMLInputElement
                           ).checked;
+                          if (includePaidPlan.value)
+                            fields.value["price-id"] = availablePrices.value[0]?.id || "";
                         },
                       }),
                       " Include a paid plan (monthly, annual, or lifetime)",
                     ]),
                   ]),
+                  !availablePrices.value.length && (prices.value.length > 0 || includePaidPlan.value) &&
+                    h("p", { role: "status" },
+                      "No unused Stripe prices are available. Add a price in Stripe or continue without a paid plan.",
+                    ),
                   includePaidPlan.value &&
                     localMode.value &&
                     h(
@@ -2903,7 +2871,7 @@ export function mountSellerApp(
                     select(
                       "price-id",
                       "Stripe price (monthly, annual, or lifetime)",
-                      priceOptions(prices.value),
+                      priceOptions(availablePrices.value),
                     ),
                 ],
                 "Create product",
@@ -2979,13 +2947,13 @@ export function mountSellerApp(
                       async () => {
                         if (
                           addPlan.value &&
-                          !unmappedPrices().some(
+                          !availablePrices.value.some(
                             (price) =>
                               price.id === fields.value["edit-price-id"],
                           )
                         )
                           throw new ApiError(
-                            "That Stripe price is already used by a plan. Choose another price.",
+                            "That Stripe price is already used by a plan or bundle. Choose another price.",
                           );
                         await tenantApi().post("/products", {
                           slug: editing.slug,
@@ -3018,24 +2986,24 @@ export function mountSellerApp(
                               disabled:
                                 !addPlan.value &&
                                 (data.billingAvailable === false ||
-                                  !unmappedPrices().length),
+                                  !availablePrices.value.length),
                               onChange: (event: Event) => {
                                 addPlan.value = (
                                   event.target as HTMLInputElement
                                 ).checked;
                                 fields.value["edit-price-id"] =
-                                  unmappedPrices()[0]?.id || "";
+                                  availablePrices.value[0]?.id || "";
                               },
                             }),
                             " Add a paid plan (monthly, annual, or lifetime)",
                           ]),
                         ]),
                         prices.value.length > 0 &&
-                          !unmappedPrices().length &&
+                          !availablePrices.value.length &&
                           h(
                             "p",
                             { id: "edit-price-note", role: "status" },
-                            "Every Stripe price is already used by a plan. Create a new monthly, annual, or lifetime price in Stripe to add another plan.",
+                            "Every Stripe price is already used by a plan or bundle. Create a new monthly, annual, or lifetime price in Stripe to add another plan.",
                           ),
                         addPlan.value && field("edit-plan-name", "Plan name"),
                         addPlan.value &&
@@ -3050,7 +3018,7 @@ export function mountSellerApp(
                           select(
                             "edit-price-id",
                             "Stripe price (monthly, annual, or lifetime)",
-                            priceOptions(unmappedPrices()),
+                            priceOptions(availablePrices.value),
                           ),
                       ],
                       "Save product",
@@ -4504,6 +4472,9 @@ export function mountSellerApp(
                                 tenantSlug: selected.value,
                                 products: overview.value.products,
                                 prices: prices.value,
+                                onPricesChanged: (ids: string[]) => {
+                                  if (overview.value) overview.value.bundlePriceIds = ids;
+                                },
                                 onExpired: clearSession,
                               }),
                             ],

@@ -94,6 +94,52 @@ test("interactive issuance returns capacity errors while a worker defers the sam
   assert.equal(job.attempts, 0);
   assert.ok(Number(job.available_at) > Date.now() + 50000);
 });
+
+test("replaying a long payment history batches SQL and preserves the original grants and key", async (t) => {
+  const history = snapshot();
+  const count = 40;
+  const grant = history.grants[0]!;
+  history.grants = Array.from({ length: count }, (_, index) => ({
+    ...grant,
+    id: `grant_${index}`,
+    invoiceId: `invoice_${index}`,
+    periodStart: grant.periodStart + index,
+    periodEnd: grant.periodEnd + index,
+  }));
+  history.invoices = history.grants.map(({ invoiceId }) => ({
+    invoiceId, currency: "usd", paidMinor: 1000, refundedMinor: 0,
+  }));
+  const billing = new Billing(db, licenses, { snapshot: async () => history });
+  await billing.reconcile("sub");
+  const grants = await db("grants").orderBy("id");
+  const metrics = await db("invoice_metrics").orderBy("invoice_id");
+  assert.equal(grants.length, count);
+  assert.equal(metrics.length, count);
+  let queries = 0;
+  const countQuery = () => { queries++; };
+  db.on("query", countQuery);
+  try {
+    await billing.reconcile("sub");
+  } finally {
+    db.removeListener("query", countQuery);
+  }
+  assert.deepEqual(await db("grants").orderBy("id"), grants);
+  assert.deepEqual(await db("invoice_metrics").orderBy("invoice_id"), metrics);
+  assert.equal((await db("emails")).length, 1);
+  t.diagnostic(`${queries} SQL statements for ${count} replayed invoices`);
+  assert.ok(queries < count, "the worker must avoid one query per historical invoice");
+});
+
+test("an unrelated publisher catalog cannot exhaust the worker's record budget for one paid plan", async () => {
+  await db("plans").insert(Array.from({ length: 20 }, (_, i) => ({
+    ...plan, id: `other_${i}`, stripe_price_id: `unused_${i}`,
+  })));
+  const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
+  await billing.enqueueReconcile(["sub"]);
+  await billing.run(async () => null, { maxApplyRecords: 10 });
+  assert.equal((await db("work").first()).state, "sent");
+  assert.equal((await db("licenses").first()).plan_id, plan.id);
+});
 after(async () => {
   await db.destroy();
   await rm(root, { recursive: true, force: true });
@@ -492,6 +538,56 @@ test("valid authenticated email conflicts are 409 while anonymous existing-custo
     status: 401,
     code: "login_required",
   });
+});
+
+test("a buyer purchasing for a new address can retry only with its unpaid guest claim", async (t) => {
+  const source = new StripeBilling(db, config, primaryTenant);
+  await db("customers").insert({
+    tenant_id: "primary", id: "owner", email: "owner@example.test", stripe_id: "cus_owner",
+  });
+  t.mock.method(source.stripe.prices, "retrieve", async () => ({
+    active: true, type: "recurring", unit_amount: 1000,
+    recurring: { interval: "year", interval_count: 1 },
+  }));
+  t.mock.method(source.stripe.customers, "create", async () => ({ id: "cus_new" }));
+  const sessions = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  const email = "gift@example.test";
+  let claim = "";
+  await source.checkout(plan, email, "owner", "hosted", {
+    issueGuestClaim: (id) => { claim = id; },
+  });
+  assert.ok(claim);
+  await assert.rejects(source.checkout(plan, email, "owner"), { code: "checkout_identity_conflict" });
+  const retry = () => source.checkout(plan, email, "owner", "hosted", { guestCustomerId: claim });
+  await retry();
+  await new Billing(db, licenses, {
+    snapshot: async () => snapshot({ customerId: "cus_new", email }),
+  }).reconcile("sub");
+  await assert.rejects(retry(), { code: "checkout_identity_conflict" });
+  assert.equal(sessions.mock.callCount(), 2);
+});
+
+test("an existing customer mapping must survive the provider price check before checkout", async (t) => {
+  const source = new StripeBilling(db, config, primaryTenant);
+  await db("customers").insert({
+    tenant_id: "primary", id: "owner", email: "owner@example.test", stripe_id: "cus_owner",
+  });
+  t.mock.method(source.stripe.prices, "retrieve", async () => {
+    await db("customers").where({ id: "owner" }).update({ stripe_id: null });
+    return {
+      active: true, type: "recurring", unit_amount: 1000,
+      recurring: { interval: "year", interval_count: 1 },
+    };
+  });
+  const sessions = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  await assert.rejects(source.checkout(plan, "owner@example.test", "owner"), {
+    code: "billing_customer_conflict",
+  });
+  assert.equal(sessions.mock.callCount(), 0);
 });
 
 test("concurrent provider mapping changes fail closed without overwriting another Stripe identity", async (t) => {

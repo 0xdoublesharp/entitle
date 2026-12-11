@@ -117,7 +117,7 @@ export class CheckoutController {
     this.element?.destroy();
     this.element = null;
   }
-  private sync(session: CheckoutSession) {
+  private sync(session: CheckoutSession, confirmed = false) {
     if (session.status.type === "expired") {
       this.revision++;
       this.release();
@@ -128,11 +128,25 @@ export class CheckoutController {
       });
       return false;
     }
-    this.update({
+    const totals = {
       amount: session.total.total.amount,
       currency: session.currency,
-      canConfirm: session.canConfirm && session.status.type === "open",
-    });
+    };
+    if (session.status.type === "complete" || confirmed) {
+      const paid =
+        session.status.type === "complete" &&
+        session.status.paymentStatus !== "unpaid";
+      this.revision++;
+      this.release();
+      this.update({
+        ...totals,
+        phase: paid ? "complete" : "pending",
+        error: "",
+        canConfirm: false,
+      });
+      return false;
+    }
+    this.update({ ...totals, canConfirm: session.canConfirm });
     return true;
   }
   async start(
@@ -177,10 +191,10 @@ export class CheckoutController {
       }
       this.actions = result.actions;
       if (!this.sync(this.actions.getSession())) return;
+      this.update({ phase: "ready" });
       sdk.on("change", (session) => {
         if (revision === this.revision && this.actions) this.sync(session);
       });
-      this.update({ phase: "ready" });
     } catch {
       if (revision !== this.revision) return;
       this.release();
@@ -210,15 +224,7 @@ export class CheckoutController {
         this.update({ phase: "ready", error: result.error.message });
         return;
       }
-      if (!this.sync(result.session)) return;
-      const complete =
-        result.session.status.type === "complete" &&
-        result.session.status.paymentStatus !== "unpaid";
-      this.release();
-      this.update({
-        phase: complete ? "complete" : "pending",
-        canConfirm: false,
-      });
+      this.sync(result.session, true);
     } catch {
       if (revision !== this.revision) return;
       this.update({
@@ -299,24 +305,26 @@ export function formatMinorAmount(
       .join("")
   );
 }
+// Catalog prices are rendered again on every keystroke in the purchase form.
+const priceFormatters = new Map<string, Intl.NumberFormat>();
 /** Formats a catalog price such as "$49 / year", or "" when the plan has no usable price. */
 export function planPrice(plan: PlanPricing) {
   if (typeof plan.unit_amount !== "number" || !plan.currency) return "";
   const currency = plan.currency.toUpperCase();
-  let digits: number;
-  try {
-    digits = new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-    }).resolvedOptions().maximumFractionDigits!;
-  } catch {
-    return "";
+  let formatter = priceFormatters.get(currency);
+  if (!formatter) {
+    try {
+      formatter = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency,
+        trailingZeroDisplay: "stripIfInteger",
+      });
+    } catch {
+      return "";
+    }
+    if (priceFormatters.size >= 32) priceFormatters.clear();
+    priceFormatters.set(currency, formatter);
   }
   const scale = 10 ** stripeExponent(currency);
-  return `${new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency,
-    minimumFractionDigits: plan.unit_amount % scale ? digits : 0,
-    maximumFractionDigits: digits,
-  }).format(plan.unit_amount / scale)}${planInterval(plan).suffix}`;
+  return `${formatter.format(plan.unit_amount / scale)}${planInterval(plan).suffix}`;
 }

@@ -44,6 +44,10 @@ export function workerContinuationScope(table: "work" | "platform_work", tenantI
   return hash(JSON.stringify([table, tenantId ?? null, jobId]));
 }
 
+// Keep the deployed webhook and StripeDouble API contract independent of SDK upgrades.
+// @ts-expect-error Stripe types accept only the SDK's newest API revision.
+export const stripeApiVersion: Stripe.LatestApiVersion = "2026-09-30.endive";
+
 // Unlike Node's socket inactivity timeout, this client keeps the request/body
 // deadline armed and aborts the actual fetch before a queue lease is released.
 export function stripeWorkerHttpClient(): Stripe.HttpClient {

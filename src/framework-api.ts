@@ -247,7 +247,6 @@ export async function frameworkRoutes(
     filename?: string,
   ) {
     const { db, tenant, licensing, artifacts } = context(req);
-    license = await licensing.effective(license);
     check(
       licensing.entitled(license),
       403,

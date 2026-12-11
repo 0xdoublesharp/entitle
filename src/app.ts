@@ -134,6 +134,8 @@ export async function buildApp(
       );
   }
   const app = Fastify({
+    // Native package links include the full validated asset filename.
+    routerOptions: { maxParamLength: 200 },
     logger:
       process.env.NODE_ENV === "test"
         ? false
@@ -810,18 +812,12 @@ export async function buildApp(
           const ip = rateLimit.normalizeIP(req.ip);
           const authorization = req.headers.authorization;
           if (!authorization?.startsWith("Bearer ")) return ip;
-          try {
-            await context(req).licensing.resolve(authorization.slice(7));
-            return `${ip}:activation:${hash(authorization)}`;
-          } catch (error) {
-            if (
-              error instanceof AppError &&
-              error.status === 401 &&
-              error.code === "invalid_activation"
-            )
-              return ip;
-            throw error;
-          }
+          // Only classify the rate-limit bucket here. The handler checks access.
+          const { db, tenant } = context(req);
+          const active = await db("installations")
+            .where({ tenant_id: tenant.id, token_hash: hash(authorization.slice(7)), active: 1 })
+            .first("id");
+          return active ? `${ip}:activation:${hash(authorization)}` : ip;
         },
       },
     };

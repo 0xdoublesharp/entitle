@@ -188,11 +188,12 @@ async function fixture(t: TestContext) {
     });
     return { authorization: `Bearer ${token}` };
   };
-  return { app, db, headers, key, now, seller };
+  return { app, db, headers, key, now, seller, config };
 }
 
 test("seller license listing filters by entitlement and paginates matching, tenant-owned rows", async (t) => {
-  const { app, db, key, now } = await fixture(t);
+  const { app, db, key, now, config } = await fixture(t);
+  config.exemptSuffixes.push("staging.example.test");
   const headers = await key("read");
   const get = (query: string) =>
     app.inject({ url: `${base}/licenses?${query}`, headers });
@@ -273,6 +274,135 @@ test("seller license listing filters by entitlement and paginates matching, tena
   const canceled = (await get("status=expiring&q=c-canceled")).json().licenses[0];
   assert.equal(canceled.status, "canceled");
   assert.equal(canceled.entitled, true);
+});
+
+test("seller lists, edits and exports count seats using the current product and development policy", async (t) => {
+  const { app, db, headers, config } = await fixture(t);
+  const url = `${base}/licenses`;
+  const listing = async () => {
+    const result = await app.inject({ url: `${url}?q=a-paid`, headers });
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json().licenses[0];
+  };
+  assert.equal((await listing()).seats_used, 2);
+  const exported = await app.inject({
+    url: `${url}/export?format=json&q=a-paid`,
+    headers,
+  });
+  assert.equal(exported.json().licenses[0].seats_used, 2);
+  const patch = await app.inject({
+    method: "PATCH",
+    url: `${url}/a-paid`,
+    headers,
+    payload: { internalNote: "policy changed" },
+  });
+  assert.equal(patch.statusCode, 200, patch.body);
+  assert.equal(patch.json().seats_used, 2);
+  config.exemptSuffixes.push("example.test");
+  assert.equal((await listing()).seats_used, 0);
+  await db("products")
+    .where({ id: "product" })
+    .update({ framework: "generic" });
+  assert.equal((await listing()).seats_used, 2);
+  await db("products")
+    .where({ id: "product" })
+    .update({ framework: "wordpress" });
+  const original = await db("installations").where({ id: "live" }).first();
+  await db.batchInsert(
+    "installations",
+    Array.from({ length: 500 }, (_, index) => {
+      const id = `zz-${String(index).padStart(3, "0")}`;
+      return {
+        ...original,
+        id,
+        installation_id: id,
+        token_hash: hash(id),
+        site_url: index === 499 ? "live.example.com" : "dev.example.test",
+      };
+    }),
+    50,
+  );
+  const page = await listing();
+  assert.equal(page.active_installations, 502);
+  assert.equal(page.seats_used, 1);
+  assert.equal(
+    (await db("installations").where({ id: "staging" }).first()).exempt,
+    1,
+  );
+});
+
+test("license views select overlapping grants in a bounded number of queries", async (t) => {
+  const { app, db, headers, now } = await fixture(t);
+  await db("sessions").insert({
+    tenant_id: "primary",
+    id: hash("buyer-session"),
+    customer_id: "buyer",
+    expires_at: now + day,
+  });
+  await db("plans").insert({
+    tenant_id: "primary",
+    id: "upgrade",
+    product_id: "product",
+    name: "Upgraded",
+    site_allowance: 9,
+    stripe_price_id: "price-upgrade",
+  });
+  const paid = await db("licenses").where({ id: "a-paid" }).first();
+  const licenses = Array.from({ length: 48 }, (_, index) => {
+    const id = `paid-${index}`;
+    return { ...paid, id, subscription_id: id, key_hash: hash(id) };
+  });
+  await db.batchInsert("licenses", licenses, 25);
+  await db.batchInsert(
+    "grants",
+    licenses.flatMap(({ id }) =>
+      ["upgrade", "plan"].map((plan_id, index) => ({
+        tenant_id: "primary",
+        id: `${id}-${index}`,
+        license_id: id,
+        plan_id,
+        invoice_id: id,
+        period_start: now - 1000 + index,
+        period_end: now + day,
+        paid_at: now,
+      })),
+    ),
+    50,
+  );
+  for (const path of ["licenses", "overview", "analytics", "me"]) {
+    const queries: string[] = [];
+    const count = ({ sql }: { sql: string }) => queries.push(sql);
+    db.on("query", count);
+    const response = await app.inject(
+      path === "me"
+        ? {
+            url: "/api/v1/tenants/primary/me",
+            headers: { cookie: "de-session-primary=buyer-session" },
+          }
+        : { url: `${base}/${path}`, headers },
+    );
+    db.removeListener("query", count);
+    assert.equal(response.statusCode, 200, response.body);
+    if (path === "analytics") {
+      assert.equal(response.json().byProduct[0].seatAllowance, 48 * 9 + 8);
+    } else {
+      const rows = response.json().licenses;
+      assert.equal(rows.length, 52);
+      assert.equal(
+        rows.filter(
+          (row: { plan_name: string; site_allowance: number }) =>
+            row.plan_name === "Upgraded" && row.site_allowance === 9,
+        ).length,
+        48,
+      );
+    }
+    assert.equal(
+      queries.filter((sql) => /\bgrants\b/i.test(sql)).length,
+      1,
+      path,
+    );
+    assert.ok(queries.length < licenses.length, `${path} queried per license`);
+  }
 });
 
 test("CSV neutralizes all formula prefixes and preserves numeric values", () => {
@@ -421,12 +551,20 @@ test("support can set an expiration for a complimentary license with no current 
   await db("licenses")
     .where({ id: "b-complimentary" })
     .update({ expires_at: null });
-  const expired = await app.inject({
-    url: `${base}/licenses?provenance=complimentary`,
+  const pending = await app.inject({
+    url: `${base}/licenses?provenance=complimentary&status=pending`,
     headers,
   });
-  assert.equal(expired.statusCode, 200, expired.body);
-  assert.equal(expired.json().licenses[0].entitled, false);
+  assert.equal(pending.statusCode, 200, pending.body);
+  assert.equal(pending.json().licenses[0].entitled, false);
+  assert.equal(pending.json().licenses[0].status, "pending");
+  const expired = await app.inject({
+    url: `${base}/licenses/export?format=json&status=expired&provenance=complimentary`,
+    headers,
+  });
+  assert.equal(expired.json().count, 0);
+  const analytics = await app.inject({ url: `${base}/analytics`, headers });
+  assert.equal(analytics.json().retention.expiredLicenses, 1);
   const result = await app.inject({
     method: "PATCH",
     url: `${base}/licenses/b-complimentary`,
@@ -441,6 +579,22 @@ test("support can set an expiration for a complimentary license with no current 
       .where({ resource_id: "b-complimentary", type: "license.renewed" })
       .first(),
   );
+});
+
+test("export search includes the seller's displayed billing and license type", async (t) => {
+  const { app, headers } = await fixture(t);
+  for (const [query, ids] of [
+    ["No subscription", ["b-complimentary"]],
+    ["paid", ["a-paid", "c-canceled", "d-revoked"]],
+    ["VIP", ["b-complimentary"]],
+  ] as const) {
+    const response = await app.inject({
+      url: `${base}/licenses/export?format=json&q=${encodeURIComponent(query)}`,
+      headers,
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(response.json().licenses.map((row: License) => row.id), ids);
+  }
 });
 
 test("exports require data scope and escape CSV for spreadsheets", async (t) => {

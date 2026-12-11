@@ -139,6 +139,7 @@ export const agentOperations: Record<string, Operation> = {
     schema: z
       .object({
         slug,
+        createOnly: z.boolean().optional(),
         name: z.string().min(1).max(200),
         framework: z
           .enum([

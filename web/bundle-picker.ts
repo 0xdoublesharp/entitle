@@ -40,6 +40,11 @@ export function bundleGroupCounts(offer: BundleOffer, selection: Set<string>) {
   }));
 }
 
+// Search filters the list as the user types, inside a purchase or editing form.
+export function preventSearchSubmit(event: KeyboardEvent) {
+  if (event.key === "Enter") event.preventDefault();
+}
+
 export function renderBundlePicker(input: {
   offers: BundleOffer[];
   offer: BundleOffer;
@@ -47,6 +52,7 @@ export function renderBundlePicker(input: {
   ownedProducts: Set<string>;
   search: string;
   checkoutEmail: string;
+  signedIn: boolean;
   disabled: boolean;
   busy: boolean;
   onOffer: (id: string) => void;
@@ -164,6 +170,7 @@ export function renderBundlePicker(input: {
                       "aria-label": "Search eligible products",
                       placeholder: "Search by name",
                       value: input.search,
+                      onKeydown: preventSearchSubmit,
                       onInput: (event: Event) =>
                         input.onSearch(
                           (event.target as HTMLInputElement).value,
@@ -214,6 +221,7 @@ export function renderBundlePicker(input: {
                 autocomplete: "email",
                 required: true,
                 disabled: input.disabled,
+                readOnly: input.signedIn,
                 placeholder: "you@example.com",
                 onInput: (event: Event) =>
                   input.onEmail((event.target as HTMLInputElement).value),

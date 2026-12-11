@@ -184,7 +184,7 @@ const fetcher: typeof fetch = async (input, init = {}) => {
     return Response.json({
       prices: [
         {
-          id: "price_annual",
+          id: "price_available",
           productName: "My plugin",
           nickname: "Annual",
           unit_amount: 1200,
@@ -339,6 +339,44 @@ test("empty product creation starts complimentary-first and keeps paid plans opt
   assert.equal(el<HTMLInputElement>("#include-paid-plan").checked, true);
   await input("#tenant-select", "beta", "change");
   assert.equal(el<HTMLInputElement>("#include-paid-plan").checked, false);
+});
+
+test("workspace switches discard product, release, and key drafts including privileged scopes", async () => {
+  await mount("/seller", () => {
+    tenants = [tenant, { ...tenant, id: "tenant-b", slug: "beta", name: "Beta" }];
+  });
+  await input("#product-name", "Alpha confidential");
+  await input("#release-changelog", "Alpha changes");
+  await input("#key-name", "Alpha reporting");
+  await input("#key-expiry", "365", "change");
+  const exportScope = () => el<HTMLInputElement>('#key-create input[value="data:export"]');
+  exportScope().click();
+  await flush();
+  assert.equal(exportScope().checked, true);
+  await input("#tenant-select", "beta", "change");
+  assert.equal(exportScope().checked, false);
+  assert.equal(el<HTMLSelectElement>("#key-expiry").value, "90");
+  for (const id of ["key-name", "release-changelog", "product-name"])
+    assert.equal(el<HTMLInputElement>(`#${id}`).value, "");
+});
+
+test("a dashboard refresh keeps the selected release product with its draft", async () => {
+  await mount("/seller", () => {
+    getOverview = () => {
+      const data = overview();
+      data.products.push({ ...data.products[0]!, id: "p2", name: "Second", slug: "second" });
+      return data;
+    };
+  });
+  await input("#release-product", "p2", "change");
+  await input("#release-version", "1.2.3");
+  await input("#release-changelog", "Only for the second plugin");
+  await click("Refresh dashboard");
+  assert.equal(el<HTMLSelectElement>("#release-product").value, "p2");
+  assert.equal(el<HTMLInputElement>("#release-version").value, "1.2.3");
+  await input("#release-product", "p1", "change");
+  assert.equal(el<HTMLInputElement>("#release-changelog").value, "");
+  assert.equal(el<HTMLInputElement>("#release-version").value, "");
 });
 
 test("compact workspace actions preserve refresh, workspace creation and sign out", async () => {
@@ -787,7 +825,7 @@ test("unconnected Stripe accounts load without an error and keep optional billin
   el<HTMLInputElement>("#include-paid-plan").click();
   await flush();
   assert.equal(el<HTMLInputElement>("#include-paid-plan").checked, true);
-  assert.equal(el<HTMLSelectElement>("#price-id").value, "price_annual");
+  assert.equal(el<HTMLSelectElement>("#price-id").value, "price_available");
 });
 
 test("unexpected price conflicts remain visible", async () => {
@@ -1291,16 +1329,17 @@ test("seller product setup sends chosen Stripe annual price and site allowance",
   await input("#plugin-basename", "new-plugin/plugin.php");
   await input("#plan-name", "Five sites");
   await input("#site-allowance", "5");
-  await input("#price-id", "price_annual", "change");
+  await input("#price-id", "price_available", "change");
   await submit("#product-create");
   const call = calls.find((c) => c.path.endsWith("/seller/products"));
   assert.deepEqual(call?.body, {
     name: "A new plugin",
+    createOnly: true,
     slug: "new-plugin",
     pluginBasename: "new-plugin/plugin.php",
     framework: "wordpress",
     frameworkConfig: {},
-    plans: [{ name: "Five sites", siteAllowance: 5, priceId: "price_annual" }],
+    plans: [{ name: "Five sites", siteAllowance: 5, priceId: "price_available" }],
   });
   assert.equal(
     new Headers(call?.init.headers).get("X-CSRF-Token"),
@@ -2463,6 +2502,7 @@ test("license table searches, combines filters, sorts numbers and dates, and res
             ...base,
             id: "a",
             customer_email: "amy@example.test",
+            internal_note: "Priority renewal",
             site_allowance: 2,
             paid_through: 4102444800000,
           },
@@ -2505,6 +2545,8 @@ test("license table searches, combines filters, sorts numbers and dates, and res
       ),
     ].map((row) => row.getAttribute("data-license-id"));
   assert.deepEqual(rows(), ["a", "c", "d", "b"]);
+  await input("#license-search", "priority renewal");
+  assert.deepEqual(rows(), ["a"]);
   await input("#license-search", "  AMY@  ");
   assert.deepEqual(rows(), ["a"]);
   await click("Clear filters");
@@ -4381,6 +4423,52 @@ test("sellers edit a complimentary pilot product, add a monthly plan, and archiv
     { archived: false },
   );
   assert.ok(dom.document.querySelector("#product-editor"));
+});
+
+test("new product prices exclude existing plans and bundles and never silently change on refresh", async () => {
+  let ids = ["price_annual", "price_bundle", "price_one", "price_two"];
+  await mount("/seller", () => {
+    getOverview = () => ({ ...overview(), bundlePriceIds: ["price_bundle"] });
+    routes.set("GET /api/v1/tenants/alpha/seller/prices", () => Response.json({
+      prices: ids.map((id) => ({
+        id, productName: "App", nickname: id, unit_amount: 1000, currency: "usd", interval: "lifetime",
+      })),
+      localMode: false,
+    }));
+  });
+  await click("Products");
+  const paid = () => el<HTMLInputElement>("#include-paid-plan");
+  paid().click();
+  await flush();
+  const picker = () => el<HTMLSelectElement>("#price-id");
+  assert.deepEqual([...picker().options].map((o) => o.value), ["price_one", "price_two"]);
+  await input("#price-id", "price_two", "change");
+  await click("Refresh dashboard");
+  assert.equal(picker().value, "price_two");
+  ids = ["price_one"];
+  await click("Refresh dashboard");
+  assert.equal(picker().value, "");
+  await submit("#product-create");
+  assert.equal(calls.some((c) => c.path.endsWith("/seller/products")), false);
+  assert.match(text(), /Choose an available Stripe price/);
+  ids = ["price_annual"];
+  await click("Refresh dashboard");
+  assert.equal(paid().checked, true);
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, true);
+  paid().click();
+  await flush();
+  assert.equal(paid().disabled, true);
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, false);
+  ids = ["price_bundle"];
+  await click("Refresh dashboard");
+  assert.equal(paid().disabled, true);
+  // A reload of the bundle catalog releases a price without a page refresh.
+  await click("Bundles");
+  await click("Products");
+  assert.equal(paid().disabled, false);
+  paid().click();
+  await flush();
+  assert.equal(picker().value, "price_bundle");
 });
 
 test("product editing offers only Stripe prices no plan uses and blocks adding a plan when none remain", async () => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import test from "node:test";
 import type Stripe from "stripe";
@@ -130,6 +131,16 @@ test("seller bundle routes resolve eligible products and keep editing permission
   assert.equal(savedOffer.statusCode, 200, savedOffer.body);
   const { id: offerId, revision } = savedOffer.json().offer;
   assert.equal(revision, 1);
+  const overview = await get("/seller/overview");
+  assert.equal(overview.statusCode, 200, overview.body);
+  assert.deepEqual(overview.json().bundlePriceIds, [offer.stripePriceId]);
+  const create = { name: "New product", framework: "generic", plans: [], createOnly: true };
+  const duplicate = await post("products", { ...create, slug: "classic" });
+  assert.equal(duplicate.statusCode, 409, duplicate.body);
+  assert.equal(duplicate.json().error.code, "product_exists");
+  assert.equal((await db("products").where({ id: "classic" }).first()).name, "classic");
+  const created = await post("products", { ...create, slug: "added" });
+  assert.equal(created.statusCode, 200, created.body);
   const impossible = await post("bundle-offers", {
     ...offer,
     slug: "impossible",
@@ -211,6 +222,18 @@ test("seller bundle routes resolve eligible products and keep editing permission
   const first = await get("/catalog");
   assert.equal(first.statusCode, 200, first.body);
   const [publicOffer] = first.json().offers;
+  const localCheckout = await app.inject({
+    method: "POST",
+    url: `${api}/bundle-offers/${offerId}/checkout`,
+    payload: {
+      revision: publicOffer.revision,
+      requestId: randomUUID(),
+      productIds: ["classic", "plain"],
+      email: "buyer@example.test",
+    },
+  });
+  assert.equal(localCheckout.statusCode, 503, localCheckout.body);
+  assert.equal(first.json().billingAvailable, false);
   assert.equal(publicOffer.id, offerId);
   assert.equal(publicOffer.count, 2);
   assert.equal(Object.hasOwn(publicOffer, "stripePriceId"), false);

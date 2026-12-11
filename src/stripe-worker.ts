@@ -49,13 +49,13 @@ function nextPage<T extends { id: string }>(page: Stripe.ApiList<T>) {
 }
 
 interface OneTimeState {
-  version: 2; target: string; revision: number; identity: string;
+  version: 3; target: string; revision: number; identity: string;
   phase: "session" | "customer" | "intent" | "charges" | "disputes" | "done";
   customerId: string; email: string; intentId?: string | undefined; priceId?: string | undefined;
   renewLicenseId?: string | undefined; currency: string;
   checkout?: CheckoutEvidence;
   paid: number; refunded: number; paidAt: number; suspended: boolean;
-  chargeCursor: string | null; chargeMore: boolean;
+  chargeCursor: string | null; chargeMore: boolean; seenCharges: string[];
   disputedCharges: string[]; disputeCursor: string | null;
 }
 
@@ -66,9 +66,9 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
   const revision = turn ? Number((await source.db("locks")
     .where({ id: reconciliationLockId(source.tenant.id, target) }).first())?.version ?? 0) : 0;
   const initial: OneTimeState = {
-    version: 2, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
+    version: 3, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
     customerId: "", email: "", currency: "", paid: 0, refunded: 0, paidAt: 0,
-    suspended: false, chargeCursor: null, chargeMore: false, disputedCharges: [], disputeCursor: null,
+    suspended: false, chargeCursor: null, chargeMore: false, seenCharges: [], disputedCharges: [], disputeCursor: null,
   };
   let state = turn ? await turn.state(slot, initial) : initial;
   if (turn && (state.version !== initial.version || state.target !== target ||
@@ -76,6 +76,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
     await turn.reset(slot);
     state = initial;
   }
+  const seenCharges = new Set(state.seenCharges);
   const read = <T>(call: (options: Stripe.RequestOptions) => Promise<T>) =>
     turn ? turn.read((options) => call({ ...source.options(), ...options })) : call(source.options());
   while (true) {
@@ -131,6 +132,14 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         state.chargeMore = page.has_more;
         turn?.work(page.data.length);
         for (const charge of page.data) {
+          // Retrying a malformed page from its cursor could keep counting the
+          // same capture. Restart from the session on the next worker attempt.
+          if (seenCharges.has(charge.id)) {
+            await turn?.reset(slot);
+            check(false, 502, "billing_pagination", "Stripe repeated a charge in the payment history.");
+          }
+          seenCharges.add(charge.id);
+          state.seenCharges.push(charge.id);
           if (!charge.paid || charge.amount_captured <= 0) continue;
           state.paid += charge.amount_captured;
           state.refunded += Math.min(charge.amount_captured, charge.amount_refunded);
@@ -164,7 +173,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
       case "done": {
         turn?.beginApply();
         check(state.checkout, 502, "billing_mismatch", "Checkout payment evidence is incomplete.");
-        const settled = state.paid > 0;
+        const settled = state.paid > 0 && state.paid === state.checkout.amountTotal;
         const invoiceId = state.intentId ?? sessionId;
         return {
           subscriptionId: target, oneTimePaymentId: sessionId, renewLicenseId: state.renewLicenseId,

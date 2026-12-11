@@ -28,7 +28,7 @@ test("structured product and seller-session operations use existing API routes",
     const io = { log: () => {}, error: () => {} };
     await runAgentOperation(
       "product-save",
-      { slug: "plugin", name: "Plugin", plans: [] },
+      { slug: "plugin", name: "Plugin", createOnly: true, plans: [] },
       env,
       io,
     );
@@ -39,6 +39,7 @@ test("structured product and seller-session operations use existing API routes",
     assert.deepEqual(calls[0]?.body, {
       slug: "plugin",
       name: "Plugin",
+      createOnly: true,
       plans: [],
     });
     await runAgentOperation("owner-sessions", {}, env, io);

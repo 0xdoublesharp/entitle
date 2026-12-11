@@ -24,6 +24,7 @@ import { validateAssetMetadata } from "./package-validation.ts";
 import { frameworks, validateFrameworkConfig } from "./frameworks.ts";
 import {
   complimentaryInput,
+  effectiveLicenses,
   installationExempt,
   productActivationKind,
 } from "./licensing.ts";
@@ -236,11 +237,11 @@ export async function sellerRoutes(
   }
   await bundleSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
-    const { db, tenant, config, licensing } = context(req);
+    const { db, tenant, config } = context(req);
     const products = await db("products").where({ tenant_id: tenant.id });
-    const licenses: SellerLicense[] = [];
-    for (const row of await sellerLicenses(db, tenant.id))
-      licenses.push({ ...row, ...(await licensing.effective(row)) });
+    const now = Date.now();
+    const rows = await sellerLicenses(db, tenant.id);
+    const licenses = (await effectiveLicenses(rows, db, tenant.id, now)).map(({ license }) => license);
     const planRows = await db<Plan>("plans").where({ tenant_id: tenant.id });
     const plans = Map.groupBy(planRows, (plan) => plan.product_id);
     const planNames = new Map(planRows.map((plan) => [plan.id, plan.name]));
@@ -260,6 +261,9 @@ export async function sellerRoutes(
     return {
       tenant,
       billingAvailable: config.localBilling || stripeConfigured(config),
+      bundlePriceIds: await db("bundle_offers")
+        .where({ tenant_id: tenant.id })
+        .pluck("stripe_price_id"),
       products,
       licenses: licenses.map((l) =>
         sellerLicense(
@@ -274,9 +278,9 @@ export async function sellerRoutes(
       metrics: await tenantMetrics(
         db,
         tenant,
-        undefined,
+        now,
         config.exemptSuffixes,
-        { products, plans: planRows },
+        { products, plans: planRows, effectiveLicenses: licenses },
       ),
       sandbox:
         (await new PublisherSandboxes(db, config).describe(tenant.id)) ?? null,
@@ -439,6 +443,7 @@ export async function sellerRoutes(
     const input = z
       .object({
         slug,
+        createOnly: z.boolean().optional(),
         name: z.string().min(1).max(200),
         framework: z.enum(frameworks).optional(),
         frameworkConfig: z.unknown().optional(),
@@ -520,6 +525,12 @@ export async function sellerRoutes(
       const existing = await tx("products")
         .where({ tenant_id: tenant.id, slug: input.slug })
         .first();
+      check(
+        !input.createOnly || !existing,
+        409,
+        "product_exists",
+        "A product already uses this slug. Edit it or choose another slug.",
+      );
       const framework = input.framework ?? existing?.framework ?? "wordpress";
       const frameworkConfig = validateFrameworkConfig(
         framework,

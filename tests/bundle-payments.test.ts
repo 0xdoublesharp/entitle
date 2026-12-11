@@ -240,6 +240,21 @@ async function paymentFixture(
   return { db, tenant, config, source, licensing, billing, order, checkout, control, input, offerId, settle, sessions, creates, customerKeys, charge };
 }
 
+test("scheduled bundle checks stay on the original merchant and skip redacted orders", async (t) => {
+  const f = await paymentFixture(t);
+  assert.equal((await f.checkout()).statusCode, 200);
+  const order = await f.order();
+  const saved = () => f.db("bundle_orders").where({ tenant_id: f.tenant.id, id: order.id });
+  await saved().update({ stripe_live_mode: 1 });
+  assert.deepEqual(await f.source.subscriptionIds(), []);
+  await saved().update({ stripe_live_mode: 0, stripe_account_id: "acct_other" });
+  assert.deepEqual(await f.source.subscriptionIds(), []);
+  await saved().update({ stripe_account_id: order.stripe_account_id });
+  assert.deepEqual(await f.source.subscriptionIds(), ["one_time:cs_bundle"]);
+  await saved().update({ status: "fulfilled", stripe_customer_id: null });
+  assert.deepEqual(await f.source.subscriptionIds(), []);
+});
+
 test("one bundle checkout grants each selected product once and isolates refund and dispute effects", async (t) => {
   const f = await paymentFixture(t, { useIntegrationDatabase: true });
   const response = await f.checkout();
@@ -747,14 +762,14 @@ test("bounded workers restart checkout snapshots after old or incompatible check
   await run(1);
   const slot = "merchant.one-time";
   for (const changed of [
-    { version: 1 },
+    { version: 2 },
     { target: "one_time:cs_different" },
     { revision: -1 },
     { identity: "previous provider account" },
   ]) {
     const checkpoint = await f.db("worker_continuations").where({ slot }).first();
     const state = unseal<Record<string, unknown>>(checkpoint.payload, f.config.secret);
-    assert.equal(state.version, 2);
+    assert.equal(state.version, 3);
     assert.equal(state.phase, "customer");
     await f.db("worker_continuations").where({ slot }).update({
       payload: seal({ ...state, ...changed }, f.config.secret),
@@ -787,6 +802,29 @@ test("missing provider customer or currency data cannot create a false settlemen
   session.currency = null;
   await assert.rejects(f.billing.reconcile(target), { code: "bundle_payment_mismatch" });
   assert.deepEqual(await f.db("licenses"), []);
+});
+
+test("repeated charge pages cannot turn a partial capture into a paid bundle, even after a restart", async (t) => {
+  const f = await paymentFixture(t);
+  assert.equal((await f.checkout()).statusCode, 200);
+  f.settle(f.sessions.get("cs_bundle")!);
+  const target = "one_time:cs_bundle";
+  const half = { ...f.charge, amount_captured: 1250 };
+  f.control.chargePage = ({ starting_after }) => ({ data: [half], has_more: !starting_after });
+  await assert.rejects(f.billing.reconcile(target), { code: "billing_pagination" });
+  await f.billing.enqueueReconcile([target]);
+  const run = (maxRequests: number) => f.billing.run(async () => null, { maxRequests });
+  await run(3);
+  assert.equal((await f.db("work").first()).attempts, 0);
+  await f.db("work").update({ available_at: 0 });
+  await run(1);
+  assert.equal((await f.db("work").first()).last_error, "processing_failed");
+  assert.equal((await f.order()).status, "pending");
+  assert.deepEqual(await f.db("licenses"), []);
+  delete f.control.chargePage;
+  await f.db("work").update({ available_at: 0 });
+  await run(8);
+  assert.equal((await f.order()).status, "fulfilled");
 });
 
 test("the worker follows all charge and dispute pages before settling a bundle", async (t) => {
