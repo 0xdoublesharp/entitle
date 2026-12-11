@@ -41,7 +41,7 @@ jobs:
           set -euo pipefail
           # Images live in the repository owner's GHCR namespace, which is lowercase.
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          [[ "$owner" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+          [[ "$owner" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 1
           image_root="ghcr.io/$owner"
           server_hash=$(git ls-files -z -- Dockerfile .dockerignore package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json .node-version apps/server packages/shared src scripts/build-server.ts LICENSE ADDITIONAL-PERMISSION.md NOTICE | sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)
           runtime_hash=$(git ls-files -z -- deploy/runtime.Dockerfile deploy/runtime-entrypoint.sh deploy/api-router-entrypoint.sh deploy/nginx.conf.template .dockerignore | sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)
@@ -274,13 +274,13 @@ jobs:
           INPUT_HASH: ${{ needs.changes.outputs.server_hash }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
           # Preserve the manifest, including single-manifest images, without wrapping it.
           docker buildx imagetools create --prefer-index=false \
             --tag "$IMAGE:source-$SOURCE_SHA" --tag "$IMAGE:input-$INPUT_HASH" "$IMAGE@$DIGEST"
           for tag in "source-$SOURCE_SHA" "input-$INPUT_HASH"; do
             published=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{.Manifest.Digest}}')
-            [[ "$published" == "$DIGEST" ]]
+            [[ "$published" == "$DIGEST" ]] || exit 1
           done
           printf '%s\n' "$DIGEST" > server-digest.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

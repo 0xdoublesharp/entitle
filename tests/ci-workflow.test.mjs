@@ -232,8 +232,8 @@ test("tag publication preserves the selected digest and rejects a registry diges
     "docker",
     `
 if [[ "$3" == create ]]; then
-  [[ " $* " == *" --prefer-index=false "* ]]
-  [[ "\u0024{!#}" == "$IMAGE@$DIGEST" ]]
+  [[ " $* " == *" --prefer-index=false "* ]] || exit 1
+  [[ "\u0024{!#}" == "$IMAGE@$DIGEST" ]] || exit 1
   printf '%s\\n' "$*" >> "$CALLS"
 elif [[ "$3" == inspect ]]; then
   if [[ "\u0024{MISMATCH:-0}" == 1 ]]; then printf 'sha256:%064d\\n' 0; else printf '%s\\n' "$DIGEST"; fi
