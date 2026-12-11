@@ -581,10 +581,14 @@ export async function reconcileBundlePayment(
     const invoice = snapshot.invoices?.[0];
     const grant = snapshot.grants[0];
     check(
-      evidence.sessionStatus === "complete" &&
-        evidence.intentId && grant?.settled && grant.priceId === order.stripe_price_id &&
+      evidence.sessionStatus === "complete" && evidence.intentId &&
+        evidence.amountTotal !== null && evidence.amountTotal >= Number(order.unit_amount),
+      409, "bundle_payment_mismatch", "The saved bundle price and Stripe checkout do not match.",
+    );
+    check(grant, 502, "billing_payment_incomplete", "The Stripe payment is not fully captured.");
+    check(
+      grant.settled && grant.priceId === order.stripe_price_id &&
         invoice?.invoiceId === evidence.intentId && invoice.currency === order.currency &&
-        evidence.amountTotal !== null && evidence.amountTotal >= Number(order.unit_amount) &&
         invoice.paidMinor === evidence.amountTotal,
       409, "bundle_payment_mismatch", "The saved bundle price and settled Stripe payment do not match.",
     );

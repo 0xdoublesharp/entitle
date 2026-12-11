@@ -659,20 +659,31 @@ export class Billing {
     );
   }
   async enqueueReconcile(subscriptionIds: string[]) {
-    for (const subscriptionId of new Set(subscriptionIds))
+    const tenantId = this.licensing.tenant.id;
+    const targets = [...new Set(subscriptionIds)];
+    // Eleven columns per row. Keep each statement below 999 SQLite bindings
+    // and release the tenant's work lock between batches for incoming events.
+    const batchSize = 80;
+    for (let i = 0; i < targets.length; i += batchSize) {
+      const batch = targets.slice(i, i + batchSize).map((subscriptionId) => ({
+        subscriptionId, id: `reconcile:${hash(subscriptionId)}`,
+      }));
       await this.db.transaction(async (tx) => {
         // Serialize scheduling with worker claims on all supported engines.
         // Keep one reusable job without changing pending retries, live leases,
         // or resource-limit holds that require explicit operator recovery.
-        await lock(tx, "work", this.licensing.tenant.id);
-        const id = `reconcile:${hash(subscriptionId)}`;
-        const existing = await tx("work")
-          .where({ tenant_id: this.licensing.tenant.id, id })
-          .first();
-        if (existing && (["pending", "running"].includes(existing.state) ||
-          (existing.state === "failed" && existing.last_error === "resource_limit"))) return;
-        const row = {
-          tenant_id: this.licensing.tenant.id,
+        await lock(tx, "work", tenantId);
+        const existing = await tx<Job>("work")
+          .where({ tenant_id: tenantId })
+          .whereIn("id", batch.map(({ id }) => id))
+          .select("id", "state", "last_error")
+          .forUpdate();
+        const keep = new Set(existing.filter((job) =>
+          job.state === "pending" || job.state === "running" ||
+          (job.state === "failed" && job.last_error === "resource_limit")
+        ).map((job) => job.id));
+        const rows = batch.filter(({ id }) => !keep.has(id)).map(({ subscriptionId, id }) => ({
+          tenant_id: tenantId,
           id,
           kind: "reconcile",
           payload: seal({ subscriptionId }, this.licensing.secret),
@@ -683,12 +694,10 @@ export class Billing {
           lease_until: 0,
           lease_owner: null,
           last_error: null,
-        };
-        if (existing)
-          await tx("work")
-            .where({ tenant_id: this.licensing.tenant.id, id })
-            .update(row);
-        else await tx("work").insert(row);
+        }));
+        if (rows.length)
+          await tx("work").insert(rows).onConflict(["tenant_id", "id"]).merge();
       });
+    }
   }
 }

@@ -131,7 +131,7 @@ async function paymentFixture(
   const creates: { params: Stripe.Checkout.SessionCreateParams; key: string | undefined }[] = [];
   const customerKeys: (string | undefined)[] = [];
   const charge = {
-    id: "ch_bundle", payment_intent: "pi_bundle", paid: true, disputed: false,
+    id: "ch_bundle", payment_intent: "pi_bundle", currency: "usd", paid: true, disputed: false,
     amount_captured: 2500, amount_refunded: 0, created: Math.floor(Date.now() / 1000),
   };
   const control: {
@@ -802,6 +802,29 @@ test("missing provider customer or currency data cannot create a false settlemen
   session.currency = null;
   await assert.rejects(f.billing.reconcile(target), { code: "bundle_payment_mismatch" });
   assert.deepEqual(await f.db("licenses"), []);
+});
+
+test("a paid bundle with incomplete capture retries without changing the order or issuing keys", async (t) => {
+  const f = await paymentFixture(t);
+  assert.equal((await f.checkout()).statusCode, 200);
+  f.settle(f.sessions.get("cs_bundle")!);
+  const target = "one_time:cs_bundle";
+  const amount = f.charge.amount_captured;
+  for (const captured of [0, amount - 1]) {
+    f.charge.amount_captured = captured;
+    await assert.rejects(f.billing.reconcile(target), { code: "billing_payment_incomplete", status: 502 });
+    assert.equal((await f.order()).status, "pending");
+    assert.deepEqual(await f.db("licenses"), []);
+    assert.deepEqual(await f.db("invoice_metrics"), []);
+  }
+  f.charge.amount_captured = amount;
+  f.charge.currency = "cad";
+  await assert.rejects(f.billing.reconcile(target), { code: "billing_mismatch" });
+  assert.equal((await f.order()).status, "pending");
+  f.charge.currency = "usd";
+  await f.billing.reconcile(target);
+  assert.equal((await f.order()).status, "fulfilled");
+  assert.equal((await f.db("licenses")).length, 2);
 });
 
 test("repeated charge pages cannot turn a partial capture into a paid bundle, even after a restart", async (t) => {

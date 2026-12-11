@@ -91,12 +91,15 @@ export async function runQueue(
           lease_owner: null,
           last_error: "processing_failed",
         });
-      const row = await query(tx)
+      const ready = query(tx)
         .whereIn("state", ["pending", "running"])
         .andWhere("available_at", "<=", now)
-        .andWhere("lease_until", "<", now)
-        .orderBy("created_at")
-        .first();
+        .andWhere("lease_until", "<", now);
+      // A seller's full-history scan can enqueue thousands of checks. Let
+      // eligible provider events through first, retaining FIFO within each kind.
+      if (table === "work")
+        ready.orderByRaw("CASE WHEN ?? = ? THEN 0 ELSE 1 END", ["kind", "stripe_event"]);
+      const row = await ready.orderBy("created_at").first();
       if (!row) return;
       const owner = randomUUID();
       await query(tx)

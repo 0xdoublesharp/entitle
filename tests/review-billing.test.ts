@@ -3,7 +3,8 @@ import test, { before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { createDb, migrate, reset, type Plan } from "../src/db.ts";
+import { migrate, reset, type Plan } from "../src/db.ts";
+import { isolatedDatabase } from "./helpers/database.ts";
 import {
   Billing,
   reconciliationLockId,
@@ -20,7 +21,7 @@ import { InMemoryArtifactStore } from "../src/storage.ts";
 const root = await mkdtemp(
   "/Volumes/Scratch/entitle/tmp/review-billing-",
 );
-const db = createDb(process.env.TEST_DATABASE_URL ?? `sqlite:${root}/db`);
+const { db, close } = await isolatedDatabase(process.env.TEST_DATABASE_URL ?? `sqlite:${root}/db`);
 const secret = "74".repeat(32);
 const licenses = new Licenses(db, secret, [], primaryTenant);
 const plan: Plan = {
@@ -109,12 +110,16 @@ test("replaying a long payment history batches SQL and preserves the original gr
   history.invoices = history.grants.map(({ invoiceId }) => ({
     invoiceId, currency: "usd", paidMinor: 1000, refundedMinor: 0,
   }));
+  // A repeated invoice on adjacent pages must keep the latest observation,
+  // even on PostgreSQL, which rejects a double update in a single upsert.
+  history.invoices.unshift({ ...history.invoices[0]!, paidMinor: 500 });
   const billing = new Billing(db, licenses, { snapshot: async () => history });
   await billing.reconcile("sub");
   const grants = await db("grants").orderBy("id");
   const metrics = await db("invoice_metrics").orderBy("invoice_id");
   assert.equal(grants.length, count);
   assert.equal(metrics.length, count);
+  assert.equal(Number(metrics[0].paid_minor), 1000);
   let queries = 0;
   const countQuery = () => { queries++; };
   db.on("query", countQuery);
@@ -141,8 +146,71 @@ test("an unrelated publisher catalog cannot exhaust the worker's record budget f
   assert.equal((await db("licenses").first()).plan_id, plan.id);
 });
 after(async () => {
-  await db.destroy();
+  await close();
   await rm(root, { recursive: true, force: true });
+});
+
+test("a new paid webhook reaches the next worker turn ahead of a scheduled backlog", async () => {
+  const snapshots: string[] = [];
+  const billing = new Billing(db, licenses, {
+    snapshot: async (subscriptionId) => {
+      snapshots.push(subscriptionId);
+      return snapshot({ subscriptionId, ...(subscriptionId === "sub_new" ? {} : { grants: [] }) });
+    },
+  });
+  const backlog = Array.from({ length: 80 }, (_, i) => `one_time:cs_test_old_${i}`);
+  await billing.enqueueReconcile(backlog);
+  await db("work").update({ created_at: Date.now() - 60000 });
+  const event = {
+    id: "evt_paid", type: "invoice.paid",
+    data: { object: { id: "in_paid", customer: "cus" } },
+  };
+  await billing.receive(event);
+  await billing.run(async () => "sub_new", { maxRequests: 1 });
+  assert.deepEqual(snapshots, ["sub_new"]);
+  assert.ok((await db("billing_events").where({ id: event.id }).first()).processed_at);
+  assert.equal((await db("licenses").first()).subscription_id, "sub_new");
+  assert.equal((await db("work").where({ kind: "reconcile", state: "pending" })).length, backlog.length);
+
+  // An event waiting on backoff must not stop scheduled work from progressing.
+  await billing.receive({ ...event, id: "evt_delayed" });
+  await db("work").where({ id: "evt_delayed" }).update({ available_at: Date.now() + 60000 });
+  await billing.run(async () => "sub_new", { maxRequests: 1 });
+  assert.equal((await db("work").where({ kind: "reconcile", state: "sent" })).length, 1);
+  assert.equal((await db("work").where({ id: "evt_delayed" }).first()).attempts, 0);
+});
+
+test("scheduling a large reconciliation pass batches SQL and respects existing leases, retries, and holds", async (t) => {
+  const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
+  const ids = Array.from({ length: 180 }, (_, i) => `one_time:cs_test_batch_${i}`);
+  const schedule = () => billing.enqueueReconcile([...ids, ...ids]);
+  let queries = 0, maxBindings = 0;
+  const count = (query: { bindings?: unknown[] }) => {
+    queries++;
+    maxBindings = Math.max(maxBindings, query.bindings?.length ?? 0);
+  };
+  db.on("query", count);
+  try {
+    await schedule();
+  } finally {
+    db.removeListener("query", count);
+  }
+  t.diagnostic(`${queries} SQL statements to schedule ${ids.length} jobs, at most ${maxBindings} bindings`);
+  assert.ok(queries < 30, "scheduler must avoid per-job transactions");
+  assert.ok(maxBindings <= 999, "each statement must fit the conservative SQLite bind limit");
+  const jobs = await db("work").orderBy("id");
+  assert.equal(jobs.length, ids.length);
+  const protectedIds = jobs.slice(0, 3).map((job) => job.id);
+  const future = Date.now() + 60000;
+  await db("work").where({ id: protectedIds[0] }).update({ attempts: 2, available_at: future });
+  await db("work").where({ id: protectedIds[1] }).update({ state: "running", lease_owner: "worker", lease_until: future });
+  await db("work").where({ id: protectedIds[2] }).update({ state: "failed", last_error: "resource_limit" });
+  const protectedJobs = () => db("work").whereIn("id", protectedIds).orderBy("id");
+  const before = await protectedJobs();
+  await db("work").whereNotIn("id", protectedIds).update({ state: "sent", attempts: 1 });
+  await Promise.all([schedule(), billing.enqueueReconcile(ids.toReversed())]);
+  assert.deepEqual(await protectedJobs(), before);
+  assert.equal((await db("work").where({ state: "pending", attempts: 0 })).length, ids.length - 3);
 });
 
 test("concurrent scheduled passes reuse one pending job per subscription and rearm completed work", async () => {

@@ -1345,6 +1345,64 @@ test("seller product setup sends chosen Stripe annual price and site allowance",
     new Headers(call?.init.headers).get("X-CSRF-Token"),
     "seller-csrf",
   );
+  assert.equal(el<HTMLInputElement>("#plugin-basename").value, "");
+  el<HTMLInputElement>("#include-paid-plan").click();
+  await flush();
+  assert.equal(el<HTMLInputElement>("#plan-name").value, "Annual");
+  assert.equal(el<HTMLInputElement>("#site-allowance").value, "1");
+});
+test("successful creation resets only the new product draft even when it used the last price", async () => {
+  await mount();
+  await input("#complimentary-email", "pilot@example.test");
+  await input("#release-version", "2.0.0");
+  await input("#key-name", "Reporting");
+  await click("Products");
+  await input("#product-name", "New app");
+  await input("#product-slug", "new-app");
+  await input("#product-framework", "generic", "change");
+  await input("#activation-kind", "site", "change");
+  const paid = () => el<HTMLInputElement>("#include-paid-plan");
+  paid().click();
+  await flush();
+  await input("#plan-name", "Team");
+  await input("#site-allowance", "6");
+  const productPath = "POST /api/v1/tenants/alpha/seller/products";
+  routes.set(productPath, () => denied(409, "Choose another product slug."));
+  await submit("#product-create");
+  assert.match(text(), /Choose another product slug/);
+  assert.equal(paid().checked, true);
+  assert.equal(el<HTMLInputElement>("#product-name").value, "New app");
+  assert.equal(el<HTMLInputElement>("#product-slug").value, "new-app");
+  assert.equal(el<HTMLSelectElement>("#activation-kind").value, "site");
+  assert.equal(el<HTMLInputElement>("#plan-name").value, "Team");
+  assert.equal(el<HTMLInputElement>("#site-allowance").value, "6");
+  assert.equal(el<HTMLSelectElement>("#price-id").value, "price_available");
+  routes.set(productPath, () => {
+    getOverview = () => {
+      const data = overview();
+      data.products.push({
+        id: "p2", name: "New app", slug: "new-app-pro", plugin_basename: "",
+        plans: [{ id: "team", name: "Team", site_allowance: 6, stripe_price_id: "price_available" }],
+      });
+      return data;
+    };
+    return Response.json({ ok: true });
+  });
+  await input("#product-slug", "new-app-pro");
+  await submit("#product-create");
+  assert.match(text(), /Product created/);
+  assert.equal(paid().checked, false);
+  assert.equal(paid().disabled, true);
+  assert.ok(!dom.document.querySelector("#price-id"));
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, false);
+  assert.equal(el<HTMLInputElement>("#product-name").value, "");
+  assert.equal(el<HTMLInputElement>("#product-slug").value, "");
+  assert.equal(el<HTMLSelectElement>("#product-framework").value, "wordpress");
+  assert.equal(el<HTMLInputElement>("#complimentary-email").value, "pilot@example.test");
+  assert.equal(el<HTMLInputElement>("#release-version").value, "2.0.0");
+  assert.equal(el<HTMLInputElement>("#key-name").value, "Reporting");
+  await input("#product-framework", "generic", "change");
+  assert.equal(el<HTMLSelectElement>("#activation-kind").value, "device");
 });
 test("license, release and key revocations require explicit confirmation and support cancellation", async () => {
   await mount();
@@ -2076,8 +2134,6 @@ test("recovery cannot expose keys when the recovery API denies tenant access", a
 test("framework selection shows only relevant identity fields and sends bounded configuration", async () => {
   await mount();
   await click("Products");
-  el<HTMLInputElement>("#include-paid-plan").click();
-  await flush();
   for (const [framework, expected] of [
     ["electron", {}],
     ["tauri", {}],
@@ -2102,6 +2158,8 @@ test("framework selection shows only relevant identity fields and sends bounded 
     ],
     ["generic", { activationKind: "site" }],
   ] as const) {
+    el<HTMLInputElement>("#include-paid-plan").click();
+    await flush();
     await input("#product-framework", framework, "change");
     assert.equal(dom.document.querySelector("#plugin-basename"), null);
     if (framework === "joomla") {
@@ -4448,12 +4506,21 @@ test("new product prices exclude existing plans and bundles and never silently c
   ids = ["price_one"];
   await click("Refresh dashboard");
   assert.equal(picker().value, "");
+  assert.equal(paid().checked, true);
+  const placeholder = el<HTMLOptionElement>('#price-id option[value=""]');
+  assert.equal(placeholder.disabled, true);
+  assert.equal(placeholder.selected, true);
+  assert.match(placeholder.textContent!, /Choose an available Stripe price/);
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, true);
   await submit("#product-create");
   assert.equal(calls.some((c) => c.path.endsWith("/seller/products")), false);
   assert.match(text(), /Choose an available Stripe price/);
+  await input("#price-id", "price_one", "change");
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, false);
   ids = ["price_annual"];
   await click("Refresh dashboard");
   assert.equal(paid().checked, true);
+  assert.match(picker().textContent!, /No unused Stripe prices/);
   assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, true);
   paid().click();
   await flush();
@@ -4469,6 +4536,21 @@ test("new product prices exclude existing plans and bundles and never silently c
   paid().click();
   await flush();
   assert.equal(picker().value, "price_bundle");
+  routes.set("GET /api/v1/tenants/alpha/seller/bundle-offers", () =>
+    Response.json({
+      offers: [{
+        id: "one", name: "Collection", status: "draft", rules: { mode: "all" },
+        stripePriceId: "price_bundle", currency: "usd", unitAmount: 1000,
+      }],
+      collections: [],
+    }),
+  );
+  await click("Bundles");
+  await click("Products");
+  assert.equal(paid().checked, true);
+  assert.equal(picker().value, "");
+  assert.match(picker().textContent!, /No unused Stripe prices/);
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, true);
 });
 
 test("product editing offers only Stripe prices no plan uses and blocks adding a plan when none remain", async () => {
@@ -4529,11 +4611,20 @@ test("product editing offers only Stripe prices no plan uses and blocks adding a
     { id: "m", name: "Monthly", site_allowance: 1, stripe_price_id: "price_month" },
   ];
   await click("Refresh dashboard");
+  const placeholder = el<HTMLOptionElement>('#edit-price-id option[value=""]');
+  assert.equal(placeholder.disabled, true);
+  assert.equal(placeholder.selected, true);
+  assert.match(placeholder.textContent!, /Choose an available Stripe price/);
+  assert.equal(el<HTMLInputElement>("#edit-add-plan").checked, true);
+  const save = () => el<HTMLButtonElement>('#product-edit button[type="submit"]');
+  assert.equal(save().disabled, true);
   const posted = calls.filter((c) => c.path.endsWith("/seller/products")).length;
   await input("#edit-plan-name", "Monthly");
   await submit("#product-edit");
   assert.match(text(), /That Stripe price is already used by a plan/);
   assert.equal(calls.filter((c) => c.path.endsWith("/seller/products")).length, posted);
+  await input("#edit-price-id", "price_isk", "change");
+  assert.equal(save().disabled, false);
   // Then the remaining price is mapped too.
   pilotPlans = [
     { id: "m", name: "Monthly", site_allowance: 1, stripe_price_id: "price_month" },
@@ -4543,8 +4634,10 @@ test("product editing offers only Stripe prices no plan uses and blocks adding a
   assert.equal(el<HTMLInputElement>("#edit-add-plan").checked, true);
   assert.equal(el<HTMLInputElement>("#edit-add-plan").disabled, false);
   assert.match(el("#edit-price-note").textContent!, /Every Stripe price is already used by a plan/);
-  assert.equal(el<HTMLSelectElement>("#edit-price-id").options.length, 0);
-  const save = () => el<HTMLButtonElement>('#product-edit button[type="submit"]');
+  const unavailable = el<HTMLSelectElement>("#edit-price-id");
+  assert.equal(unavailable.options.length, 1);
+  assert.equal(unavailable.options[0]!.disabled, true);
+  assert.match(unavailable.textContent!, /No unused Stripe prices/);
   assert.equal(save().disabled, true);
   el<HTMLInputElement>("#edit-add-plan").click();
   await flush();

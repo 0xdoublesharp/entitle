@@ -1024,11 +1024,15 @@ export class StripeBilling implements BillingSource {
       .join("customers", function () {
         this.on("customers.tenant_id", "licenses.tenant_id").andOn("customers.id", "licenses.customer_id");
       })
-      .where({ "licenses.tenant_id": this.tenant.id })
+      .where({ "licenses.tenant_id": this.tenant.id, "licenses.refund_revoked": 0 })
       .whereNotNull("customers.stripe_id")
       .whereNotNull("licenses.one_time_payment_id")
       .pluck<string[]>("one_time_payment_id");
-    for (const session of payments) result.push(`one_time:${session}`);
+    // Full refunds permanently revoke access. Keep suspended and manually
+    // revoked purchases current, and retain legacy IDs without a mode prefix.
+    const oppositeMode = this.config.stripeLiveMode ? "cs_test_" : "cs_live_";
+    for (const session of payments)
+      if (!session.startsWith(oppositeMode)) result.push(`one_time:${session}`);
     return result.concat(await bundleSessionIds(this));
   }
 }

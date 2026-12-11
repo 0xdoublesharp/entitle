@@ -479,10 +479,7 @@ export function mountSellerApp(
             installations: SellerInstallation[];
             nextCursor: string | null;
           } | null>(null);
-        const initialFields = (): Record<string, string> => ({
-          "seller-email": "",
-          "tenant-name": "",
-          "tenant-slug": "",
+        const initialProductFields = {
           "product-name": "",
           "product-slug": "",
           "plugin-basename": "",
@@ -496,12 +493,18 @@ export function mountSellerApp(
           "jetbrains-since-build": "",
           "jetbrains-until-build": "",
           "activation-kind": "device",
-          "release-target": "",
-          "release-signature": "",
-          "release-min-system-version": "",
           "plan-name": "Annual",
           "site-allowance": "1",
           "price-id": "",
+        };
+        const initialFields = (): Record<string, string> => ({
+          "seller-email": "",
+          "tenant-name": "",
+          "tenant-slug": "",
+          ...initialProductFields,
+          "release-target": "",
+          "release-signature": "",
+          "release-min-system-version": "",
           "release-product": "",
           "release-version": "",
           "release-changelog": "",
@@ -705,10 +708,7 @@ export function mountSellerApp(
             prices.value = priceData.prices;
             localMode.value = priceData.localMode;
             keys.value = keyData.keys;
-            if (!includePaidPlan.value)
-              fields.value["price-id"] = availablePrices.value[0]?.id || "";
-            else if (!availablePrices.value.some((p) => p.id === fields.value["price-id"]))
-              fields.value["price-id"] = "";
+            clearUnavailablePrices();
             if (!data.products.some((p) => p.id === fields.value["release-product"]))
               selectReleaseProduct(data.products[0]);
             fields.value["release-signature"] = "";
@@ -954,7 +954,7 @@ export function mountSellerApp(
         const select = (
           id: string,
           label: string,
-          options: { value: string; label: string }[],
+          options: { value: string; label: string; disabled?: boolean }[],
         ) =>
           h("div", { class: "form-field" }, [
             h("label", { for: id }, label),
@@ -997,7 +997,7 @@ export function mountSellerApp(
                 },
               },
               options.map((item) =>
-                h("option", { value: item.value }, item.label),
+                h("option", { value: item.value, disabled: item.disabled }, item.label),
               ),
             ),
           ]);
@@ -1027,8 +1027,8 @@ export function mountSellerApp(
                     busy.value ||
                     (["complimentary-issue", "release-upload"].includes(id) &&
                       !overview.value?.products.length) ||
-                    (id === "product-create" && includePaidPlan.value && !availablePrices.value.length) ||
-                    (id === "product-edit" && addPlan.value && !availablePrices.value.length),
+                    (id === "product-create" && includePaidPlan.value && !fields.value["price-id"]) ||
+                    (id === "product-edit" && addPlan.value && !fields.value["edit-price-id"]),
                 },
                 label,
               ),
@@ -1486,8 +1486,14 @@ export function mountSellerApp(
             for (const plan of product.plans) claimed.add(plan.stripe_price_id);
           return prices.value.filter((price) => !claimed.has(price.id));
         });
-        const priceOptions = (list: Price[]) =>
-          list.map((price) => ({
+        const clearUnavailablePrices = () => {
+          for (const id of ["price-id", "edit-price-id"]) {
+            if (!availablePrices.value.some((price) => price.id === fields.value[id]))
+              fields.value[id] = "";
+          }
+        };
+        const priceOptions = computed(() =>
+          availablePrices.value.map((price) => ({
             value: price.id,
             label: `${price.productName} · ${price.nickname || price.id} · ${
               price.unit_amount === null
@@ -1496,7 +1502,25 @@ export function mountSellerApp(
                   ? planPrice({ ...price, billing_interval: "lifetime" })
                   : `${money(price.currency, price.unit_amount)}/${price.interval}`
             }`,
-          }));
+          })),
+        );
+        const priceSelect = (id: "price-id" | "edit-price-id") =>
+          select(
+            id,
+            "Stripe price (monthly, annual, or lifetime)",
+            fields.value[id]
+              ? priceOptions.value
+              : [
+                  {
+                    value: "",
+                    label: priceOptions.value.length
+                      ? "Choose an available Stripe price"
+                      : "No unused Stripe prices available",
+                    disabled: true,
+                  },
+                  ...priceOptions.value,
+                ],
+          );
         const releaseProduct = () =>
           overview.value!.products.find(
             (p) => p.id === fields.value["release-product"],
@@ -2749,6 +2773,8 @@ export function mountSellerApp(
                           },
                         ],
                   });
+                  Object.assign(fields.value, initialProductFields);
+                  includePaidPlan.value = false;
                   await dashboard();
                   notice.value = "Product created.";
                 },
@@ -2867,12 +2893,7 @@ export function mountSellerApp(
                         : "Device allowance",
                       "number",
                     ),
-                  includePaidPlan.value &&
-                    select(
-                      "price-id",
-                      "Stripe price (monthly, annual, or lifetime)",
-                      priceOptions(availablePrices.value),
-                    ),
+                  includePaidPlan.value && priceSelect("price-id"),
                 ],
                 "Create product",
               ),
@@ -3014,12 +3035,7 @@ export function mountSellerApp(
                               : "Device allowance",
                             "number",
                           ),
-                        addPlan.value &&
-                          select(
-                            "edit-price-id",
-                            "Stripe price (monthly, annual, or lifetime)",
-                            priceOptions(availablePrices.value),
-                          ),
+                        addPlan.value && priceSelect("edit-price-id"),
                       ],
                       "Save product",
                     ),
@@ -4473,7 +4489,9 @@ export function mountSellerApp(
                                 products: overview.value.products,
                                 prices: prices.value,
                                 onPricesChanged: (ids: string[]) => {
-                                  if (overview.value) overview.value.bundlePriceIds = ids;
+                                  if (!overview.value) return;
+                                  overview.value.bundlePriceIds = ids;
+                                  clearUnavailablePrices();
                                 },
                                 onExpired: clearSession,
                               }),

@@ -345,6 +345,17 @@ Schedule `reconcile` with a billing:reconcile key for `primary` in standalone, o
 
 ## Upgrade and migration
 
+For MySQL, use MySQL 8 or later for license queries that rely on window
+functions. Before upgrading, check how the application authenticates to the
+database. A cached login can keep working until the database restarts.
+Use verified TLS, for example by adding
+`?ssl=%7B%22rejectUnauthorized%22%3Atrue%2C%22verifyIdentity%22%3Atrue%7D`
+to a MySQL URL with a trusted certificate and matching hostname. For
+`caching_sha2_password` without TLS, pin a trusted server public key with
+`?serverPublicKey=<URL-encoded PEM>`. This protects the login exchange only.
+The [fixture instructions](testing.md#real-integration-fixtures) show how to
+encode the key. Test a fresh login before switching traffic.
+
 Back up database, objects and APP_SECRET together before migrations. Compose installations that mounted `ENTITLE_DATA_DIR` itself at `/data` must move the application's files into `${ENTITLE_DATA_DIR}/app` before starting the current Compose files; see [operator maintenance](operator-maintenance.md#move-data-into-the-app-subdirectory). Stop competing application versions. Migrations run under Knex's migration lock and retain populated pre-tenant data in tenant `primary`; prior buyer sessions/login tokens are invalidated. There are no old unscoped API aliases. Update PHP clients to `/api/v1/tenants/SLUG`.
 
 Ship and apply the complete `src/migrations/` directory with each application release. Migrations cover framework identities, commerce, account security, operations, sandboxes, durable events and verified price history. Existing products retain their WordPress identity. Platform checkout attempts and leases prevent independent duplicate subscriptions. Tenant API keys predating migration005 with no expiry fail closed; replace them through the owner's key controls. Existing buyers' purchased time is preserved.

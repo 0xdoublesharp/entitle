@@ -66,8 +66,17 @@ TEST_MYSQL_DATABASE_URL="mysql://root:entitle-test@127.0.0.1:53306/entitle?serve
 ```
 
 `TEST_SAAS_DATABASE_URL` selects PostgreSQL or MySQL for suites using the shared
-isolated-database helper. Run those core suites against each engine when changing
-schema, locking or transactional behavior. Keep ordinary `DATABASE_URL` unset
+isolated-database helper. For example, set it to each disposable parent URL
+in turn and run the license, payment, privacy, and download checks.
+
+```sh
+node --test --test-concurrency=1 tests/license-management.test.ts \
+  tests/framework-publication.test.ts tests/review-billing.test.ts \
+  tests/billing-privacy.test.ts tests/bundle-payments.test.ts
+```
+
+Run the affected suites against each engine when changing schema, locking,
+or transactional behavior. Keep ordinary `DATABASE_URL` unset
 for a test run unless a specific fixture documents otherwise.
 
 `TEST_REDIS_URL` enables the real optional Redis tests. Supply an isolated local

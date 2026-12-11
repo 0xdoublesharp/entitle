@@ -13,7 +13,6 @@ import { PlatformBilling } from "../src/platform-billing.ts";
 import { StripeBilling } from "../src/stripe.ts";
 import { InMemoryArtifactStore } from "../src/storage.ts";
 import { Releases } from "../src/releases.ts";
-import { Licenses } from "../src/licensing.ts";
 import { Auth } from "../src/auth.ts";
 import { hash, unseal, csrf, seal } from "../src/crypto.ts";
 import type { Message } from "../src/email.ts";
@@ -825,38 +824,46 @@ test("buyer account lists no installations until the first site activation", asy
 test("buyer account includes a paid plan created during effective license projection", async (t) => {
   const f = await fixture(t);
   const purchase = await commerce(f);
-  const original = Licenses.prototype.effective;
+  const query = f.db.client.query.bind(f.db.client);
+  const now = Date.now();
+  const plan = f.db("plans").insert({
+    tenant_id: "primary",
+    id: "concurrent-upgrade",
+    product_id: purchase.productId,
+    name: "Five seats",
+    site_allowance: 5,
+    stripe_price_id: "price_upgrade",
+  }).toSQL();
+  const grant = f.db("grants").insert({
+    tenant_id: "primary",
+    id: "upgrade-grant",
+    license_id: purchase.licenseId,
+    plan_id: "concurrent-upgrade",
+    invoice_id: "upgrade-invoice",
+    period_start: now - 1000,
+    period_end: now + 86400000,
+    paid_at: now,
+  }).toSQL();
+  // Apply the payment after the account reads its licenses, immediately before
+  // the grant query. SQLite's pool has one connection, so reuse it here.
   let upgraded = false;
   t.mock.method(
-    Licenses.prototype,
-    "effective",
-    async function (
-      this: Licenses,
-      ...args: Parameters<Licenses["effective"]>
-    ) {
-      if (!upgraded && args[0].id === purchase.licenseId) {
+    f.db.client,
+    "query",
+    async (
+      connection: unknown,
+      statement: { sql: string; bindings?: unknown[] },
+    ) => {
+      if (
+        !upgraded &&
+        /\bfrom [`"]grants[`"]/i.test(statement.sql) &&
+        statement.bindings?.includes(purchase.licenseId)
+      ) {
         upgraded = true;
-        const now = Date.now();
-        await f.db("plans").insert({
-          tenant_id: "primary",
-          id: "concurrent-upgrade",
-          product_id: purchase.productId,
-          name: "Five seats",
-          site_allowance: 5,
-          stripe_price_id: "price_upgrade",
-        });
-        await f.db("grants").insert({
-          tenant_id: "primary",
-          id: "upgrade-grant",
-          license_id: purchase.licenseId,
-          plan_id: "concurrent-upgrade",
-          invoice_id: "upgrade-invoice",
-          period_start: now - 1000,
-          period_end: now + 86400000,
-          paid_at: now,
-        });
+        await query(connection, plan);
+        await query(connection, grant);
       }
-      return original.apply(this, args);
+      return query(connection, statement);
     },
   );
   const response = await f.app.inject({
@@ -864,6 +871,7 @@ test("buyer account includes a paid plan created during effective license projec
     headers: purchase.browser,
   });
   assert.equal(response.statusCode, 200, response.body);
+  assert.ok(upgraded, "the upgrade must land during the account request");
   assert.equal(response.json().licenses[0].plan_name, "Five seats");
   assert.equal(response.json().licenses[0].site_allowance, 5);
 });

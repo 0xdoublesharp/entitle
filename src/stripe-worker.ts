@@ -103,7 +103,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         const customer = await read((options) => source.stripe.customers.retrieve(state.customerId, {}, options));
         state.email = customer.deleted ? "" : customer.email ?? "";
         const checkout = state.checkout;
-        if (state.intentId && state.priceId) state.phase = "charges";
+        if (state.intentId && state.priceId && state.currency) state.phase = "charges";
         else if (checkout?.orderId && checkout.intentId && checkout.sessionStatus === "complete" && checkout.paymentStatus === "unpaid")
           state.phase = "intent";
         else state.phase = "done";
@@ -141,6 +141,12 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
           seenCharges.add(charge.id);
           state.seenCharges.push(charge.id);
           if (!charge.paid || charge.amount_captured <= 0) continue;
+          // Compare amounts in the Checkout currency. Localized presentment
+          // totals are separate and must never contribute to this sum.
+          if (charge.currency !== state.currency || providerId(charge.payment_intent) !== state.intentId) {
+            await turn?.reset(slot);
+            check(false, 502, "billing_mismatch", "The captured charge does not match Checkout.");
+          }
           state.paid += charge.amount_captured;
           state.refunded += Math.min(charge.amount_captured, charge.amount_refunded);
           const paidAt = charge.created * 1000;
