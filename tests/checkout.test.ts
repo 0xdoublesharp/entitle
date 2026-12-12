@@ -405,3 +405,23 @@ test("plan prices follow Stripe's minor-unit encoding rather than Intl display d
     // Intl separates currency codes from amounts with a no-break space.
     assert.equal(price(amount, currency), `${expected} / month`, currency);
 });
+
+test("a large international catalog keeps currencies and billing terms distinct when revisited", () => {
+  const currencies = [
+    "USD", "CAD", "MXN", "BRL", "PEN", "DOP", "UYU", "ARS",
+    "GBP", "EUR", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK",
+    "RON", "TRY", "GEL", "RSD", "AED", "QAR", "SAR", "ILS",
+    "ZAR", "EGP", "MAD", "KES", "GHS", "NGN", "INR", "PKR",
+    "THB", "MYR", "PHP", "SGD", "HKD", "CNY", "AUD", "NZD",
+  ];
+  for (const currency of currencies) {
+    const expected = (19.95).toLocaleString("en-US", { style: "currency", currency });
+    assert.equal(
+      planPrice({ unit_amount: 1995, currency, billing_interval: "month" }),
+      `${expected} / month`,
+      currency,
+    );
+  }
+  assert.equal(planPrice({ unit_amount: 19900, currency: "usd", billing_interval: "year" }), "$199 / year");
+  assert.equal(planPrice({ unit_amount: 39900, currency: "nzd", billing_interval: "lifetime" }), "NZ$399 one-time");
+});

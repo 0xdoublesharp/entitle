@@ -2752,6 +2752,34 @@ test("bundle offer loading can be retried, and inactive panels ignore late autho
   assert.equal(requests, 4);
 });
 
+test("signing out as the bundle catalog loads leaves no private seller data on screen", async () => {
+  const catalog = Promise.withResolvers<unknown>();
+  const logout = Promise.withResolvers<unknown>();
+  // Headers arrive first, then both response bodies finish in the same turn.
+  const pendingBody = (body: Promise<unknown>) =>
+    Object.assign(new Response(), { json: () => body });
+  await mount("/seller", () => {
+    routes.set("GET /api/v1/tenants/alpha/seller/bundle-offers", () => pendingBody(catalog.promise));
+    routes.set("POST /api/v1/platform/auth/logout", () => pendingBody(logout.promise));
+  });
+  await click("Bundles");
+  await click("Sign out");
+  assert.ok(calls.some((call) => call.path.endsWith("/seller/bundle-offers")));
+  assert.ok(calls.some((call) => call.path.endsWith("/auth/logout")));
+  logout.resolve({ ok: true });
+  catalog.resolve({
+    offers: [{
+      id: "private", name: "Private offer", status: "draft", rules: { mode: "all" },
+      stripePriceId: "price_available", currency: "usd", unitAmount: 1000,
+    }],
+    collections: [],
+  });
+  await flush();
+  assert.ok(button("Email seller sign-in link"));
+  assert.doesNotMatch(text(), /Private offer|Alpha plugins|seller@example.test/);
+  assert.ok(!dom.document.querySelector("#seller-panel-bundles"));
+});
+
 test("leaving bundle forms during a save keeps the next seller panel independent", async () => {
   for (const [label, form, route] of [
     ["New offer", ".bundle-offer-form", "bundle-offers"],
@@ -4481,6 +4509,29 @@ test("sellers edit a complimentary pilot product, add a monthly plan, and archiv
     { archived: false },
   );
   assert.ok(dom.document.querySelector("#product-editor"));
+});
+
+test("a paid-plan selection queued during a price refresh cannot post a stale price or a free product", async () => {
+  await mount();
+  await click("Products");
+  await input("#product-name", "Paid app");
+  await input("#product-slug", "paid-app");
+  const paid = el<HTMLInputElement>("#include-paid-plan");
+  assert.equal(paid.disabled, false);
+  routes.set("GET /api/v1/tenants/alpha/seller/prices", () =>
+    Response.json({ prices: [], localMode: false }),
+  );
+  button("Refresh dashboard").click();
+  paid.click();
+  await flush();
+  assert.equal(el<HTMLInputElement>("#include-paid-plan").checked, true);
+  assert.equal(el<HTMLInputElement>("#product-name").value, "Paid app");
+  assert.equal(el<HTMLSelectElement>("#price-id").value, "");
+  assert.match(el("#price-id").textContent!, /No unused Stripe prices/);
+  assert.equal(el<HTMLButtonElement>('#product-create button[type="submit"]').disabled, true);
+  await submit("#product-create");
+  assert.ok(!calls.some((call) => call.path.endsWith("/seller/products")));
+  assert.match(text(), /Choose an available Stripe price or uncheck the paid plan/);
 });
 
 test("new product prices exclude existing plans and bundles and never silently change on refresh", async () => {

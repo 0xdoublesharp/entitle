@@ -282,6 +282,29 @@ test("renewal uses the license holder's email even after editing an ordinary pur
   );
 });
 
+test("a suspended license ends a pending renewal and reinstatement never changes a new purchase back to renewal", async () => {
+  const licenses = [license({})];
+  const checkouts = await mountBuyer("", licenses);
+  await input("#checkout-email", "gift@example.test");
+  await click("Renew license");
+  assert.ok(element("#renewal-notice"));
+  licenses[0]!.suspended = true;
+  await click("Refresh licenses");
+  assert.ok(!dom.document.querySelector("#renewal-notice"));
+  assert.equal(element<HTMLInputElement>("#checkout-email").readOnly, false);
+  assert.equal(element<HTMLInputElement>("#checkout-email").value, "gift@example.test");
+  element<HTMLInputElement>('input[value="default-plan"]').click();
+  await flush();
+  licenses[0]!.suspended = false;
+  await click("Refresh licenses");
+  assert.ok(!dom.document.querySelector("#renewal-notice"));
+  assert.equal(element<HTMLInputElement>('input[name="plan"]:checked').value, "default-plan");
+  await submit(".checkout-form");
+  assert.deepEqual(checkouts, [
+    { planId: "default-plan", email: "gift@example.test", uiMode: "elements" },
+  ]);
+});
+
 test("account expiry from privacy or refresh clears the payment form and both purchase emails", async () => {
   for (const source of ["privacy", "refresh"]) {
     let expired = false;
