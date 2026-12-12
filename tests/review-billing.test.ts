@@ -180,6 +180,45 @@ test("a new paid webhook reaches the next worker turn ahead of a scheduled backl
   assert.equal((await db("work").where({ id: "evt_delayed" }).first()).attempts, 0);
 });
 
+test("deferred purchases cannot starve scheduled refunds or newer provider events across worker turns", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const visits: string[] = [];
+  const worker = () => new Billing(db, licenses, {
+    snapshot: async (subscriptionId) => {
+      visits.push(subscriptionId);
+      return snapshot({ subscriptionId, fullyRefunded: subscriptionId === "sub_existing" });
+    },
+  });
+  await new Billing(db, licenses, { snapshot: async () => snapshot({ subscriptionId: "sub_existing" }) })
+    .reconcile("sub_existing");
+  await db("tenants").where({ id: "primary" }).update({ suspended: 1 });
+  await worker().enqueueReconcile(["sub_existing"]);
+  const receive = (id: string) => worker().receive({
+    id, type: "invoice.paid", data: { object: { id: `in_${id}`, customer: "cus" } },
+  });
+  const turn = () => worker().run(async (event) => event.id, { maxRequests: 1 });
+  // Each turn is far enough apart for earlier holds to become ready again.
+  // A worker restart must not lose the seller's place in the rotation.
+  for (let i = 0; i < 6; i++) {
+    now++;
+    await receive(`evt_held_${i}`);
+  }
+  for (let i = 0; i < 4; i++) {
+    await turn();
+    now += 61000;
+  }
+  assert.equal((await db("licenses").first()).refund_revoked, 1);
+  assert.deepEqual(visits, ["evt_held_0", "evt_held_1", "evt_held_2", "sub_existing"]);
+  assert.equal((await db("work").where({ kind: "stripe_event", state: "pending", attempts: 0 })).length, 6);
+  await receive("evt_later");
+  for (let i = 0; i < 7; i++) {
+    await turn();
+    now += 61000;
+  }
+  assert.ok(visits.includes("evt_later"), "repeated holds should rejoin the queue when their delay expires");
+});
+
 test("scheduling a large reconciliation pass batches SQL and respects existing leases, retries, and holds", async (t) => {
   const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
   const ids = Array.from({ length: 180 }, (_, i) => `one_time:cs_test_batch_${i}`);

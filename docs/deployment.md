@@ -343,6 +343,11 @@ Schedule `reconcile` with a billing:reconcile key for `primary` in standalone, o
 
 `jobs`/`platform-jobs` show safe state. Processing errors retry within a 72-hour window with backoff capped at one hour; `resource_limit` holds require explicit recovery as described above. Failed jobs remain recoverable through individual or bounded bulk retry APIs; explicit retry starts a fresh retry window. Daily mail budgets defer rather than consuming failure retries or discarding encrypted keys. Monitor failed counts and oldest pending jobs. Platform mail defaults to 1,000 attempts per UTC day each for sign-in links and protected account/security mail (expired sign-in links are canceled without charging the budget), and seller signup defaults to 500 creations per hour; configure `PLATFORM_DAILY_EMAIL_LIMIT` and `MAX_SELLER_SIGNUPS_PER_HOUR` separately from each tenant's `DAILY_EMAIL_LIMIT`.
 
+When Stripe events and scheduled checks are both ready for a seller, the worker
+claims up to three events before taking a scheduled check. Delayed jobs rejoin
+their queue when the delay expires. A busy seller can keep taking payments
+while the worker checks existing licenses for missed refunds and disputes.
+
 ## Upgrade and migration
 
 For MySQL, use MySQL 8 or later for license queries that rely on window

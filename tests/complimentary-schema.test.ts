@@ -19,11 +19,11 @@ const predecessors = [
   "012_business_events",
   "013_platform_price_history",
 ];
-async function fixture(run: (db: DB) => Promise<void>) {
+async function fixture(run: (db: DB) => Promise<void>, parent?: string) {
   const directory = await mkdtemp(
     "/Volumes/Scratch/entitle/tmp/complimentary-schema-",
   );
-  const database = await isolatedDatabase(`sqlite:${directory}/db`);
+  const database = await isolatedDatabase(`sqlite:${directory}/db`, parent);
   try {
     await database.db.migrate.latest({
       migrationSource: {
@@ -257,7 +257,7 @@ test("complimentary MySQL upgrade resumes committed column and index DDL without
     assert.equal((await db("licenses").first()).provenance, "paid");
     assert.equal((await db("installations").first()).license_id, "paid");
     await assert.rejects(db("licenses").where({ id: "paid" }).delete());
-  }));
+  }, process.env.TEST_MYSQL_DATABASE_URL));
 
 test("complimentary SQLite upgrade rolls back interrupted rebuilding and restores foreign key enforcement", async (t) =>
   fixture(async (db) => {
