@@ -475,16 +475,18 @@ export async function openBundleCheckout(
 export async function bundleSessionIds(source: StripeBilling): Promise<string[]> {
   const tenantId = source.tenant.id;
   const now = Date.now();
+  const merchant = {
+    tenant_id: tenantId, stripe_account_id: checkoutAccount(source),
+    stripe_live_mode: Number(source.config.stripeLiveMode === true),
+  };
   const sessions = await source.db<BundleOrder>("bundle_orders")
-    .where({ tenant_id: tenantId })
+    .where(merchant)
     .whereIn("status", ["pending", "fulfilled"])
+    .whereNotNull("stripe_customer_id")
     .whereNotNull("stripe_session_id")
     .pluck<string[]>("stripe_session_id");
   const unresolved = await source.db<BundleOrder>("bundle_orders")
-    .where({
-      tenant_id: tenantId, status: "pending",
-      stripe_account_id: checkoutAccount(source), stripe_live_mode: Number(source.config.stripeLiveMode === true),
-    })
+    .where({ ...merchant, status: "pending" })
     .whereNull("stripe_session_id")
     .whereNull("stripe_payment_intent_id")
     .whereNotNull("attempt_started_at")
@@ -579,10 +581,14 @@ export async function reconcileBundlePayment(
     const invoice = snapshot.invoices?.[0];
     const grant = snapshot.grants[0];
     check(
-      evidence.sessionStatus === "complete" &&
-        evidence.intentId && grant?.settled && grant.priceId === order.stripe_price_id &&
+      evidence.sessionStatus === "complete" && evidence.intentId &&
+        evidence.amountTotal !== null && evidence.amountTotal >= Number(order.unit_amount),
+      409, "bundle_payment_mismatch", "The saved bundle price and Stripe checkout do not match.",
+    );
+    check(grant, 502, "billing_payment_incomplete", "The Stripe payment is not fully captured.");
+    check(
+      grant.settled && grant.priceId === order.stripe_price_id &&
         invoice?.invoiceId === evidence.intentId && invoice.currency === order.currency &&
-        evidence.amountTotal !== null && evidence.amountTotal >= Number(order.unit_amount) &&
         invoice.paidMinor === evidence.amountTotal,
       409, "bundle_payment_mismatch", "The saved bundle price and settled Stripe payment do not match.",
     );

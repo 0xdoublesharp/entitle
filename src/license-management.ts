@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { matchesLicenseSearch } from "../packages/shared/license-search.ts";
 import { recordBusinessEvent } from "./business-events.ts";
-import { lock, type DB, type License, type Plan } from "./db.ts";
+import { lock, type DB, type License } from "./db.ts";
 import { check } from "./errors.ts";
 import {
-  effectiveLicense,
+  effectiveLicenses,
   entitlementEnd,
+  installationExempt,
+  productActivationKind,
   type Licenses,
 } from "./licensing.ts";
 
@@ -26,6 +29,7 @@ const displayOrder: readonly LicenseStatus[] = [
   "revoked",
   "suspended",
   "lifetime",
+  "pending",
   "expired",
   "canceled",
   "expiring",
@@ -121,7 +125,7 @@ function licenseState(
   return {
     active: entitled,
     expiring: entitled && !lifetime && end <= now + expiringWithinDays * day,
-    expired: !revoked && !suspended && !lifetime && !entitled,
+    expired: !revoked && !suspended && !lifetime && end > 0 && end <= now,
     pending: !revoked && !suspended && !lifetime && end <= 0,
     canceled,
     revoked,
@@ -130,35 +134,24 @@ function licenseState(
   };
 }
 
-async function sellerLicenseSummary(
-  db: DB,
-  tenantId: string,
+function sellerLicenseSummary(
   row: SellerLicenseRow,
   state: ReturnType<typeof licenseState>,
-  now: number,
+  planName: string | undefined,
 ) {
-  const license = await effectiveLicense(row, db, tenantId, now);
-  const plan =
-    license.plan_id !== null && license.plan_id !== row.plan_id
-      ? (
-          await db<Plan>("plans")
-            .where({ tenant_id: tenantId, id: license.plan_id })
-            .first("name")
-        )?.name
-      : row.plan_name;
   return {
     id: row.id,
     customer_id: row.customer_id,
     customer_email: row.customer_email,
     product_id: row.product_id,
     product_name: row.product_name,
-    plan_id: license.plan_id,
-    plan_name: plan ?? row.bundle_name ?? "Complimentary",
+    plan_id: row.plan_id,
+    plan_name: planName ?? row.plan_name ?? row.bundle_name ?? "Complimentary",
     provenance: row.provenance,
     billing_status: row.billing_status,
     status: displayOrder.find((status) => state[status]) ?? "active",
     entitled: state.active,
-    site_allowance: license.site_allowance,
+    site_allowance: row.site_allowance,
     active_installations: 0,
     seats_used: 0,
     paid_through: Number(row.paid_through),
@@ -172,47 +165,65 @@ async function sellerLicenseSummary(
   };
 }
 
-type SellerLicense = Awaited<ReturnType<typeof sellerLicenseSummary>>;
+type SellerLicense = ReturnType<typeof sellerLicenseSummary>;
 
 async function addInstallationCounts(
   db: DB,
   tenantId: string,
   licenses: SellerLicense[],
+  exemptSuffixes: readonly string[],
 ) {
   if (!licenses.length) return;
-  const counts = await db("installations")
+  const byId = new Map(licenses.map((row) => [row.id, row]));
+  const active = db("installations")
     .where({ tenant_id: tenantId, active: 1 })
-    .whereIn(
-      "license_id",
-      licenses.map((row) => row.id),
-    )
-    .groupBy("license_id")
-    .select<
-      {
-        license_id: string;
-        active_installations: number | string;
-        seats_used: number | string;
-      }[]
-    >(
-      "license_id",
-      db.raw("COUNT(*) AS ??", ["active_installations"]),
-      db.raw("SUM(CASE WHEN ?? = 0 THEN 1 ELSE 0 END) AS ??", [
-        "exempt",
-        "seats_used",
-      ]),
-    );
-  const byId = new Map(counts.map((row) => [row.license_id, row]));
-  for (const license of licenses) {
-    const count = byId.get(license.id);
-    license.active_installations = Number(count?.active_installations ?? 0);
-    license.seats_used = Number(count?.seats_used ?? 0);
+    .whereIn("license_id", [...byId.keys()]);
+  if (!exemptSuffixes.length) {
+    const counts = await active
+      .groupBy("license_id")
+      .select<{ license_id: string; total: number | string }[]>(
+        "license_id",
+        db.raw("COUNT(*) AS ??", ["total"]),
+      );
+    for (const count of counts) {
+      const license = byId.get(count.license_id)!;
+      license.active_installations = Number(count.total);
+      license.seats_used = license.active_installations;
+    }
+    return;
   }
+  // Stored exemption flags reflect the last activation, not today's policy.
+  const products = await db("products")
+    .where({ tenant_id: tenantId })
+    .whereIn("id", [...new Set(licenses.map((row) => row.product_id))])
+    .select("id", "framework", "framework_config");
+  const kinds = new Map(
+    products.map((product) => [product.id, productActivationKind(product)]),
+  );
+  let cursor: string | undefined;
+  do {
+    const query = active
+      .clone()
+      .select("id", "license_id", "site_url")
+      .orderBy("id")
+      .limit(500);
+    if (cursor !== undefined) query.where("id", ">", cursor);
+    const installations = await query;
+    for (const installation of installations) {
+      const license = byId.get(installation.license_id)!;
+      license.active_installations++;
+      const kind = kinds.get(license.product_id)!;
+      if (!installationExempt(installation.site_url, kind, exemptSuffixes))
+        license.seats_used++;
+    }
+    cursor = installations.length === 500 ? installations.at(-1)!.id : undefined;
+  } while (cursor !== undefined);
 }
 
 export async function listSellerLicenses(
   db: DB,
   tenantId: string,
-  licensing: Pick<Licenses, "tenant">,
+  licensing: Pick<Licenses, "tenant" | "exemptSuffixes">,
   filters: LicenseFilters,
   now = Date.now(),
 ) {
@@ -238,28 +249,22 @@ export async function listSellerLicenses(
     const batch = query.clone().limit(batchSize);
     if (cursor !== undefined) batch.where("l.id", ">", cursor);
     const rows = await batch;
-    for (const row of rows) {
-      const state = licenseState(row, now, filters.expiringWithinDays);
-      if (filters.status && !state[filters.status]) continue;
-      const license = await sellerLicenseSummary(db, tenantId, row, state, now);
-      if (
-        search &&
-        ![
-          license.customer_email,
-          license.id,
-          license.product_name,
-          license.plan_name,
-          license.internal_note,
-        ].some((value) => value?.toLowerCase().includes(search))
-      )
-        continue;
+    const { status, expiringWithinDays } = filters;
+    const matchingRows = status
+      ? rows.filter((row) => licenseState(row, now, expiringWithinDays)[status])
+      : rows;
+    const effective = await effectiveLicenses(matchingRows, db, tenantId, now);
+    for (const { license: row, planName } of effective) {
+      const state = licenseState(row, now, expiringWithinDays);
+      const license = sellerLicenseSummary(row, state, planName);
+      if (search && !matchesLicenseSearch(license, search)) continue;
       matches.push(license);
       if (matches.length > filters.limit) break;
     }
     cursor = rows.length === batchSize ? rows.at(-1)!.id : undefined;
   } while (cursor !== undefined && matches.length <= filters.limit);
   const licenses = matches.slice(0, filters.limit);
-  await addInstallationCounts(db, tenantId, licenses);
+  await addInstallationCounts(db, tenantId, licenses, licensing.exemptSuffixes);
   return {
     licenses,
     nextCursor: matches.length > filters.limit ? licenses.at(-1)!.id : null,
@@ -275,7 +280,7 @@ export function csvCell(value: unknown): string {
 export async function exportSellerLicenses(
   db: DB,
   tenantId: string,
-  licensing: Pick<Licenses, "tenant">,
+  licensing: Pick<Licenses, "tenant" | "exemptSuffixes">,
   filters: LicenseFilters,
   format: "csv" | "json",
   now = Date.now(),
@@ -329,6 +334,7 @@ export async function updateSellerLicense(
   licenseId: string,
   input: LicenseUpdate,
   actor: LicenseActor,
+  exemptSuffixes: readonly string[],
   now = Date.now(),
 ) {
   const { internalNote, expiresAt, siteAllowance } =
@@ -385,14 +391,13 @@ export async function updateSellerLicense(
       .where("l.id", licenseId)
       .first();
     check(row, 404, "not_found", "License not found.");
-    const summary = await sellerLicenseSummary(
-      tx,
-      tenantId,
-      row,
+    const [result] = await effectiveLicenses([row], tx, tenantId, now);
+    const summary = sellerLicenseSummary(
+      result!.license,
       licenseState(row, now, 30),
-      now,
+      result!.planName,
     );
-    await addInstallationCounts(tx, tenantId, [summary]);
+    await addInstallationCounts(tx, tenantId, [summary], exemptSuffixes);
     return summary;
   });
 }

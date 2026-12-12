@@ -3,7 +3,8 @@ import test, { before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { createDb, migrate, reset, type Plan } from "../src/db.ts";
+import { migrate, reset, type Plan } from "../src/db.ts";
+import { isolatedDatabase } from "./helpers/database.ts";
 import {
   Billing,
   reconciliationLockId,
@@ -20,7 +21,7 @@ import { InMemoryArtifactStore } from "../src/storage.ts";
 const root = await mkdtemp(
   "/Volumes/Scratch/entitle/tmp/review-billing-",
 );
-const db = createDb(process.env.TEST_DATABASE_URL ?? `sqlite:${root}/db`);
+const { db, close } = await isolatedDatabase(process.env.TEST_DATABASE_URL ?? `sqlite:${root}/db`);
 const secret = "74".repeat(32);
 const licenses = new Licenses(db, secret, [], primaryTenant);
 const plan: Plan = {
@@ -94,9 +95,161 @@ test("interactive issuance returns capacity errors while a worker defers the sam
   assert.equal(job.attempts, 0);
   assert.ok(Number(job.available_at) > Date.now() + 50000);
 });
+
+test("replaying a long payment history batches SQL and preserves the original grants and key", async (t) => {
+  const history = snapshot();
+  const count = 40;
+  const grant = history.grants[0]!;
+  history.grants = Array.from({ length: count }, (_, index) => ({
+    ...grant,
+    id: `grant_${index}`,
+    invoiceId: `invoice_${index}`,
+    periodStart: grant.periodStart + index,
+    periodEnd: grant.periodEnd + index,
+  }));
+  history.invoices = history.grants.map(({ invoiceId }) => ({
+    invoiceId, currency: "usd", paidMinor: 1000, refundedMinor: 0,
+  }));
+  // A repeated invoice on adjacent pages must keep the latest observation,
+  // even on PostgreSQL, which rejects a double update in a single upsert.
+  history.invoices.unshift({ ...history.invoices[0]!, paidMinor: 500 });
+  const billing = new Billing(db, licenses, { snapshot: async () => history });
+  await billing.reconcile("sub");
+  const grants = await db("grants").orderBy("id");
+  const metrics = await db("invoice_metrics").orderBy("invoice_id");
+  assert.equal(grants.length, count);
+  assert.equal(metrics.length, count);
+  assert.equal(Number(metrics[0].paid_minor), 1000);
+  let queries = 0;
+  const countQuery = () => { queries++; };
+  db.on("query", countQuery);
+  try {
+    await billing.reconcile("sub");
+  } finally {
+    db.removeListener("query", countQuery);
+  }
+  assert.deepEqual(await db("grants").orderBy("id"), grants);
+  assert.deepEqual(await db("invoice_metrics").orderBy("invoice_id"), metrics);
+  assert.equal((await db("emails")).length, 1);
+  t.diagnostic(`${queries} SQL statements for ${count} replayed invoices`);
+  assert.ok(queries < count, "the worker must avoid one query per historical invoice");
+});
+
+test("an unrelated publisher catalog cannot exhaust the worker's record budget for one paid plan", async () => {
+  await db("plans").insert(Array.from({ length: 20 }, (_, i) => ({
+    ...plan, id: `other_${i}`, stripe_price_id: `unused_${i}`,
+  })));
+  const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
+  await billing.enqueueReconcile(["sub"]);
+  await billing.run(async () => null, { maxApplyRecords: 10 });
+  assert.equal((await db("work").first()).state, "sent");
+  assert.equal((await db("licenses").first()).plan_id, plan.id);
+});
 after(async () => {
-  await db.destroy();
+  await close();
   await rm(root, { recursive: true, force: true });
+});
+
+test("a new paid webhook reaches the next worker turn ahead of a scheduled backlog", async () => {
+  const snapshots: string[] = [];
+  const billing = new Billing(db, licenses, {
+    snapshot: async (subscriptionId) => {
+      snapshots.push(subscriptionId);
+      return snapshot({ subscriptionId, ...(subscriptionId === "sub_new" ? {} : { grants: [] }) });
+    },
+  });
+  const backlog = Array.from({ length: 80 }, (_, i) => `one_time:cs_test_old_${i}`);
+  await billing.enqueueReconcile(backlog);
+  await db("work").update({ created_at: Date.now() - 60000 });
+  const event = {
+    id: "evt_paid", type: "invoice.paid",
+    data: { object: { id: "in_paid", customer: "cus" } },
+  };
+  await billing.receive(event);
+  await billing.run(async () => "sub_new", { maxRequests: 1 });
+  assert.deepEqual(snapshots, ["sub_new"]);
+  assert.ok((await db("billing_events").where({ id: event.id }).first()).processed_at);
+  assert.equal((await db("licenses").first()).subscription_id, "sub_new");
+  assert.equal((await db("work").where({ kind: "reconcile", state: "pending" })).length, backlog.length);
+
+  // An event waiting on backoff must not stop scheduled work from progressing.
+  await billing.receive({ ...event, id: "evt_delayed" });
+  await db("work").where({ id: "evt_delayed" }).update({ available_at: Date.now() + 60000 });
+  await billing.run(async () => "sub_new", { maxRequests: 1 });
+  assert.equal((await db("work").where({ kind: "reconcile", state: "sent" })).length, 1);
+  assert.equal((await db("work").where({ id: "evt_delayed" }).first()).attempts, 0);
+});
+
+test("deferred purchases cannot starve scheduled refunds or newer provider events across worker turns", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const visits: string[] = [];
+  const worker = () => new Billing(db, licenses, {
+    snapshot: async (subscriptionId) => {
+      visits.push(subscriptionId);
+      return snapshot({ subscriptionId, fullyRefunded: subscriptionId === "sub_existing" });
+    },
+  });
+  await new Billing(db, licenses, { snapshot: async () => snapshot({ subscriptionId: "sub_existing" }) })
+    .reconcile("sub_existing");
+  await db("tenants").where({ id: "primary" }).update({ suspended: 1 });
+  await worker().enqueueReconcile(["sub_existing"]);
+  const receive = (id: string) => worker().receive({
+    id, type: "invoice.paid", data: { object: { id: `in_${id}`, customer: "cus" } },
+  });
+  const turn = () => worker().run(async (event) => event.id, { maxRequests: 1 });
+  // Each turn is far enough apart for earlier holds to become ready again.
+  // A worker restart must not lose the seller's place in the rotation.
+  for (let i = 0; i < 6; i++) {
+    now++;
+    await receive(`evt_held_${i}`);
+  }
+  for (let i = 0; i < 4; i++) {
+    await turn();
+    now += 61000;
+  }
+  assert.equal((await db("licenses").first()).refund_revoked, 1);
+  assert.deepEqual(visits, ["evt_held_0", "evt_held_1", "evt_held_2", "sub_existing"]);
+  assert.equal((await db("work").where({ kind: "stripe_event", state: "pending", attempts: 0 })).length, 6);
+  await receive("evt_later");
+  for (let i = 0; i < 7; i++) {
+    await turn();
+    now += 61000;
+  }
+  assert.ok(visits.includes("evt_later"), "repeated holds should rejoin the queue when their delay expires");
+});
+
+test("scheduling a large reconciliation pass batches SQL and respects existing leases, retries, and holds", async (t) => {
+  const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
+  const ids = Array.from({ length: 180 }, (_, i) => `one_time:cs_test_batch_${i}`);
+  const schedule = () => billing.enqueueReconcile([...ids, ...ids]);
+  let queries = 0, maxBindings = 0;
+  const count = (query: { bindings?: unknown[] }) => {
+    queries++;
+    maxBindings = Math.max(maxBindings, query.bindings?.length ?? 0);
+  };
+  db.on("query", count);
+  try {
+    await schedule();
+  } finally {
+    db.removeListener("query", count);
+  }
+  t.diagnostic(`${queries} SQL statements to schedule ${ids.length} jobs, at most ${maxBindings} bindings`);
+  assert.ok(queries < 30, "scheduler must avoid per-job transactions");
+  assert.ok(maxBindings <= 999, "each statement must fit the conservative SQLite bind limit");
+  const jobs = await db("work").orderBy("id");
+  assert.equal(jobs.length, ids.length);
+  const protectedIds = jobs.slice(0, 3).map((job) => job.id);
+  const future = Date.now() + 60000;
+  await db("work").where({ id: protectedIds[0] }).update({ attempts: 2, available_at: future });
+  await db("work").where({ id: protectedIds[1] }).update({ state: "running", lease_owner: "worker", lease_until: future });
+  await db("work").where({ id: protectedIds[2] }).update({ state: "failed", last_error: "resource_limit" });
+  const protectedJobs = () => db("work").whereIn("id", protectedIds).orderBy("id");
+  const before = await protectedJobs();
+  await db("work").whereNotIn("id", protectedIds).update({ state: "sent", attempts: 1 });
+  await Promise.all([schedule(), billing.enqueueReconcile(ids.toReversed())]);
+  assert.deepEqual(await protectedJobs(), before);
+  assert.equal((await db("work").where({ state: "pending", attempts: 0 })).length, ids.length - 3);
 });
 
 test("concurrent scheduled passes reuse one pending job per subscription and rearm completed work", async () => {
@@ -492,6 +645,56 @@ test("valid authenticated email conflicts are 409 while anonymous existing-custo
     status: 401,
     code: "login_required",
   });
+});
+
+test("a buyer purchasing for a new address can retry only with its unpaid guest claim", async (t) => {
+  const source = new StripeBilling(db, config, primaryTenant);
+  await db("customers").insert({
+    tenant_id: "primary", id: "owner", email: "owner@example.test", stripe_id: "cus_owner",
+  });
+  t.mock.method(source.stripe.prices, "retrieve", async () => ({
+    active: true, type: "recurring", unit_amount: 1000,
+    recurring: { interval: "year", interval_count: 1 },
+  }));
+  t.mock.method(source.stripe.customers, "create", async () => ({ id: "cus_new" }));
+  const sessions = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  const email = "gift@example.test";
+  let claim = "";
+  await source.checkout(plan, email, "owner", "hosted", {
+    issueGuestClaim: (id) => { claim = id; },
+  });
+  assert.ok(claim);
+  await assert.rejects(source.checkout(plan, email, "owner"), { code: "checkout_identity_conflict" });
+  const retry = () => source.checkout(plan, email, "owner", "hosted", { guestCustomerId: claim });
+  await retry();
+  await new Billing(db, licenses, {
+    snapshot: async () => snapshot({ customerId: "cus_new", email }),
+  }).reconcile("sub");
+  await assert.rejects(retry(), { code: "checkout_identity_conflict" });
+  assert.equal(sessions.mock.callCount(), 2);
+});
+
+test("an existing customer mapping must survive the provider price check before checkout", async (t) => {
+  const source = new StripeBilling(db, config, primaryTenant);
+  await db("customers").insert({
+    tenant_id: "primary", id: "owner", email: "owner@example.test", stripe_id: "cus_owner",
+  });
+  t.mock.method(source.stripe.prices, "retrieve", async () => {
+    await db("customers").where({ id: "owner" }).update({ stripe_id: null });
+    return {
+      active: true, type: "recurring", unit_amount: 1000,
+      recurring: { interval: "year", interval_count: 1 },
+    };
+  });
+  const sessions = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  await assert.rejects(source.checkout(plan, "owner@example.test", "owner"), {
+    code: "billing_customer_conflict",
+  });
+  assert.equal(sessions.mock.callCount(), 0);
 });
 
 test("concurrent provider mapping changes fail closed without overwriting another Stripe identity", async (t) => {

@@ -11,7 +11,7 @@ import type { Customer, DB, License, Plan, Tenant, Tx } from "./db.ts";
 import { lock } from "./db.ts";
 import type { Config } from "./config.ts";
 import { check } from "./errors.ts";
-import { stripeWorkerHttpClient, workerTurn } from "./worker-continuation.ts";
+import { stripeApiVersion, stripeWorkerHttpClient, workerTurn } from "./worker-continuation.ts";
 import { oneTimeSnapshot, workerSnapshot, workerResolveSubscription } from "./stripe-worker.ts";
 import { licenseCanRenew } from "./licensing.ts";
 import { openBundleCheckout, bundleSessionIds, type BundleCheckoutInput } from "./bundle-orders.ts";
@@ -195,7 +195,7 @@ export class StripeBilling implements BillingSource {
       "Stripe billing is not configured.",
     );
     return (this.client ??= new Stripe(this.config.stripeSecret, {
-      apiVersion: "2026-09-30.endive",
+      apiVersion: stripeApiVersion,
       maxNetworkRetries: 2,
       timeout: 20000,
       httpClient: stripeWorkerHttpClient(),
@@ -512,7 +512,8 @@ export class StripeBilling implements BillingSource {
       .first();
     if (customer) {
       const ownsGuest =
-        !authenticatedCustomerId &&
+        !mustExist &&
+        authenticatedCustomerId !== customer.id &&
         guest.guestCustomerId === customer.id &&
         (allowGuestRetry || !(await tx("licenses")
           .where({ tenant_id: this.tenant.id, customer_id: customer.id }).first()));
@@ -649,18 +650,24 @@ export class StripeBilling implements BillingSource {
       promotion = { discounts: [{ promotion_code: promo.id }] };
     }
     const stripeId = await this.checkoutStripeCustomer(customer);
-    if (!authenticatedCustomerId)
-      await this.db.transaction(async (tx) => {
-        await lock(tx, "billing", this.tenant.id);
+    await this.db.transaction(async (tx) => {
+      await lock(tx, "billing", this.tenant.id);
+      // Price and customer lookups happen outside SQL. Closure or reassignment
+      // during either request must not open Checkout for the old identity.
+      const mapped = await tx("customers").where({
+        tenant_id: this.tenant.id, id: customer.id, email, stripe_id: stripeId,
+      }).first("id");
+      check(mapped, 409, "billing_customer_conflict", "Billing customer mapping changed. Retry after signing in.");
+      if (authenticatedCustomerId !== customer.id)
         check(
           !(await tx("licenses")
             .where({ tenant_id: this.tenant.id, customer_id: customer.id })
             .first()),
-          401,
-          "login_required",
+          authenticatedCustomerId ? 409 : 401,
+          authenticatedCustomerId ? "checkout_identity_conflict" : "login_required",
           "Sign in before purchasing another license.",
         );
-      });
+    });
     const metadata = {
       product_id: plan.product_id,
       plan_id: plan.id,
@@ -1011,6 +1018,21 @@ export class StripeBilling implements BillingSource {
       this.options(),
     ))
       result.push(s.id);
+    // Stripe's subscription list never includes lifetime purchases. Revisit
+    // their saved Checkout IDs so a missed refund or dispute is recoverable.
+    const payments = await this.db("licenses")
+      .join("customers", function () {
+        this.on("customers.tenant_id", "licenses.tenant_id").andOn("customers.id", "licenses.customer_id");
+      })
+      .where({ "licenses.tenant_id": this.tenant.id, "licenses.refund_revoked": 0 })
+      .whereNotNull("customers.stripe_id")
+      .whereNotNull("licenses.one_time_payment_id")
+      .pluck<string[]>("one_time_payment_id");
+    // Full refunds permanently revoke access. Keep suspended and manually
+    // revoked purchases current, and retain legacy IDs without a mode prefix.
+    const oppositeMode = this.config.stripeLiveMode ? "cs_test_" : "cs_live_";
+    for (const session of payments)
+      if (!session.startsWith(oppositeMode)) result.push(`one_time:${session}`);
     return result.concat(await bundleSessionIds(this));
   }
 }

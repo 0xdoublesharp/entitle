@@ -10,7 +10,7 @@ import {
 import type { PropType } from "vue";
 import { ApiClient, ApiError, errorMessage } from "./api.ts";
 import type { Product } from "./api.ts";
-import { bundlePrice } from "./bundle-picker.ts";
+import { bundlePrice, preventSearchSubmit } from "./bundle-picker.ts";
 import { applicationHref } from "./navigation.ts";
 
 interface BundleCollection {
@@ -172,6 +172,7 @@ const BundleChecklist = defineComponent({
             "aria-label": `Search ${props.label.toLowerCase()}`,
             placeholder: "Search by name",
             value: search.value,
+            onKeydown: preventSearchSubmit,
             onInput: (event: Event) => {
               search.value = inputValue(event);
             },
@@ -214,6 +215,7 @@ export const SellerBundlePanel = defineComponent({
     tenantSlug: { type: String, required: true },
     products: { type: Array as PropType<Product[]>, required: true },
     prices: { type: Array as PropType<SellerPrice[]>, required: true },
+    onPricesChanged: Function as PropType<(ids: string[]) => void>,
     onExpired: { type: Function as PropType<() => void>, required: true },
   },
   setup(props) {
@@ -224,6 +226,9 @@ export const SellerBundlePanel = defineComponent({
     const slugEdited = ref(false);
     const loaded = ref(false);
     const working = ref(false);
+    const listDisabled = computed(
+      () => working.value || !!offerEdit.value || !!collectionEdit.value,
+    );
     const failure = ref("");
     const notice = ref("");
     let active = true;
@@ -237,7 +242,10 @@ export const SellerBundlePanel = defineComponent({
       }>("/bundle-offers");
       if (!active) return;
       offers.value = data.offers;
+      props.onPricesChanged?.(data.offers.map((offer) => offer.stripePriceId));
       collections.value = data.collections;
+      offerEdit.value = undefined;
+      collectionEdit.value = undefined;
       loaded.value = true;
     };
     const run = async (action: () => Promise<void>) => {
@@ -677,13 +685,6 @@ export const SellerBundlePanel = defineComponent({
               installationEditor(rules, items),
               preview(rules, items),
               h("div", { class: "button-row" }, [
-                h(
-                  "button",
-                  { type: "submit", value: "published" },
-                  offer.status === "published"
-                    ? "Save changes"
-                    : "Publish offer",
-                ),
                 offer.status !== "published" &&
                   h(
                     "button",
@@ -694,6 +695,13 @@ export const SellerBundlePanel = defineComponent({
                     },
                     "Save draft",
                   ),
+                h(
+                  "button",
+                  { type: "submit", value: "published" },
+                  offer.status === "published"
+                    ? "Save changes"
+                    : "Publish offer",
+                ),
                 button(
                   "Cancel",
                   () => {
@@ -774,10 +782,16 @@ export const SellerBundlePanel = defineComponent({
               )
           : h("div", { class: "bundle-seller-layout" }, [
               h("div", { class: "button-row" }, [
-                button("New offer", () => editOffer(), working.value),
-                button("New collection", () => editCollection(), working.value),
+                button("New offer", () => editOffer(), listDisabled.value),
                 button(
-                  "Reload",
+                  "New collection",
+                  () => editCollection(),
+                  listDisabled.value,
+                ),
+                button(
+                  offerEdit.value || collectionEdit.value
+                    ? "Discard changes and reload"
+                    : "Reload",
                   () => {
                     void run(load);
                   },
@@ -829,7 +843,7 @@ export const SellerBundlePanel = defineComponent({
                           button(
                             `Edit ${offer.name}`,
                             () => editOffer(offer),
-                            working.value,
+                            listDisabled.value,
                           ),
                           offer.status !== "archived" &&
                             button(
@@ -837,7 +851,7 @@ export const SellerBundlePanel = defineComponent({
                               () => {
                                 void saveOffer(offer, "archived");
                               },
-                              working.value,
+                              listDisabled.value,
                             ),
                         ]),
                       ]),
@@ -862,7 +876,7 @@ export const SellerBundlePanel = defineComponent({
                         button(
                           `Edit ${collection.name}`,
                           () => editCollection(collection),
-                          working.value,
+                          listDisabled.value,
                         ),
                       ]),
                     ),

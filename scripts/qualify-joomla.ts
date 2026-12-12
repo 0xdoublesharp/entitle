@@ -82,6 +82,11 @@ const admin = await mysql.createConnection({
   port: 53306,
   user: "root",
   password: process.env.JOOMLA_MYSQL_PASSWORD ?? "entitle-test",
+  serverPublicKey: await readFile(
+    process.env.JOOMLA_MYSQL_PUBLIC_KEY_FILE ??
+      join(process.env.SCRATCH_ROOT ?? scratch, "data/mysql/public_key.pem"),
+    "utf8",
+  ),
 });
 let app: Awaited<ReturnType<typeof buildApp>> | undefined;
 let db: ReturnType<typeof createDb> | undefined;

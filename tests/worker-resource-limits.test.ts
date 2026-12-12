@@ -55,19 +55,54 @@ test("the Stripe HTTP adapter works outside a worker or caller deadline", async 
 
 test("a slow provider read receives the worker's own deadline cancellation", async (t) => {
   const f = await fixture(t);
+  const job = await f.job();
+  t.mock.method(performance, "now", () => 1000);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const turn = new WorkerTurn({
-    db: f.db, secret: f.secret, job: await f.job(), table: "work", budgetMs: 50,
+    db: f.db, secret: f.secret, job, table: "work", budgetMs: 50,
   });
   t.after(() => turn.close());
-  await assert.rejects(turn.read(() => new Promise<void>((resolve, reject) => {
-    const deadline = setTimeout(() => reject(Error("worker did not cancel the provider signal")), 2000);
-    turn.signal.addEventListener("abort", () => {
-      clearTimeout(deadline);
-      resolve();
-    }, { once: true });
-  })), DeferredJob);
+  const pending = turn.read(() => new Promise<void>((resolve) => {
+    turn.signal.addEventListener("abort", () => resolve(), { once: true });
+  }));
+  t.mock.timers.tick(49);
+  assert.equal(turn.signal.aborted, false);
+  t.mock.timers.tick(1);
   assert.ok(turn.signal.aborted);
+  await assert.rejects(pending, DeferredJob);
 });
+
+for (const failure of ["connection reset", "Stripe SDK timeout", "elapsed deadline"] as const) {
+  test(`provider read failures preserve the queue retry policy on ${failure}`, async (t) => {
+    const f = await fixture(t);
+    // Only an ordinary failure may exhaust the retry window on an old job.
+    await f.db("work").where({ id: "job" }).update({ created_at: Date.now() - 4 * 86400000 });
+    let clock = 1000;
+    t.mock.method(performance, "now", () => clock);
+    let attempted = false;
+    await runQueue(f.db, "work", (job) => withWorkerTurn({
+      db: f.db, secret: f.secret, job, table: "work", tenantId: "primary", budgetMs: 5000,
+    }, async () => {
+      const turn = workerTurn()!;
+      await turn.read(async () => {
+        attempted = true;
+        // The monotonic deadline can expire before the abort timer fires.
+        if (failure === "elapsed deadline") clock += 5000;
+        throw new Stripe.errors.StripeConnectionError({
+          detail: failure === "Stripe SDK timeout"
+            ? Stripe.HttpClient.makeTimeoutError()
+            : Object.assign(Error("connection reset"), { code: "ECONNRESET" }),
+        });
+      });
+    }), 1, "primary", {});
+    assert.ok(attempted);
+    const job = await f.job();
+    const deferred = failure !== "connection reset";
+    assert.equal(job.state, deferred ? "pending" : "failed");
+    assert.equal(job.attempts, deferred ? 0 : 1);
+    assert.equal(job.last_error, deferred ? "resource_budget" : "processing_failed");
+  });
+}
 
 test("invalid or oversized staged evidence rolls back without disturbing an existing fact", async (t) => {
   const f = await fixture(t);

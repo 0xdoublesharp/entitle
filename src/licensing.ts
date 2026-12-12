@@ -1,6 +1,6 @@
 import { recordBusinessEvent } from "./business-events.ts";
 import { randomUUID } from "node:crypto";
-import type { DB, Tx, License, Installation, Customer, TenantContext } from "./db.ts";
+import type { DB, Tx, License, Installation, Customer, Plan, TenantContext } from "./db.ts";
 import { hash, random, seal, unseal } from "./crypto.ts";
 import { check } from "./errors.ts";
 import { enqueueEmail } from "./email.ts";
@@ -48,38 +48,86 @@ export function installationExempt(site: string, kind: "site" | "device", suffix
     return false;
   }
 }
+
+type GrantPlan = Pick<Plan, "id" | "name" | "site_allowance"> & {
+  license_id: string;
+};
+
+// Keep the largest overlapping paid allowance. In a gap, choose the latest
+// plan that has begun, even if the stored projection includes a future plan.
+const grantPriority = `
+  CASE WHEN grants.period_end > ? THEN 1 ELSE 0 END DESC,
+  CASE WHEN grants.period_end > ? THEN plans.site_allowance ELSE 0 END DESC,
+  grants.period_start DESC, grants.paid_at DESC, grants.id DESC`;
+
+export async function effectiveLicenses<T extends License>(
+  licenses: readonly T[],
+  tx: Tx,
+  tenantId: string,
+  now: number,
+) {
+  const ids = licenses
+    .filter((license) => license.provenance !== "complimentary")
+    .map((license) => license.id);
+  const plansByLicense = new Map<string, GrantPlan>();
+  // Bound the parameter count for large dashboards and return only the
+  // winning plan per license, regardless of the number of past renewals.
+  const batchSize = 501; // One full seller page plus its cursor lookahead.
+  for (let offset = 0; offset < ids.length; offset += batchSize) {
+    const batch = ids.slice(offset, offset + batchSize);
+    const grants = tx("grants")
+      .join("plans", function () {
+        this.on("plans.id", "grants.plan_id").andOn(
+          "plans.tenant_id",
+          "grants.tenant_id",
+        );
+      })
+      .where("grants.tenant_id", tenantId)
+      .whereIn("grants.license_id", batch)
+      .andWhere("grants.period_start", "<=", now)
+      .whereRaw("?? > ??", ["grants.period_end", "grants.period_start"])
+      .select<GrantPlan[]>(
+        "grants.license_id",
+        "plans.id",
+        "plans.name",
+        "plans.site_allowance",
+      );
+    let winners: GrantPlan[];
+    if (batch.length === 1) {
+      winners = await grants.orderByRaw(grantPriority, [now, now]).limit(1);
+    } else {
+      const rank = tx.raw(
+        `ROW_NUMBER() OVER (PARTITION BY grants.license_id ORDER BY ${grantPriority}) AS priority`,
+        [now, now],
+      );
+      winners = await tx
+        .from(grants.select(rank).as("ranked"))
+        .where("priority", 1)
+        .select<GrantPlan[]>("*");
+    }
+    for (const plan of winners) plansByLicense.set(plan.license_id, plan);
+  }
+  return licenses.map((license) => {
+    const plan = plansByLicense.get(license.id);
+    return {
+      license: plan
+        ? { ...license, plan_id: plan.id, site_allowance: plan.site_allowance }
+        : license,
+      planName: plan?.name,
+    };
+  });
+}
+
 export async function effectiveLicense(
   l: License,
   tx: Tx,
   tenantId: string,
   now: number,
-): Promise<License> {
-  if (l.provenance === "complimentary") return l;
-  // Overlapping paid grants retain the largest purchased allowance through
-  // its paid period. In a gap, retain the most recent plan that has begun,
-  // rather than a cached projection of a future plan from reconciliation.
-  const grant = await tx("grants")
-    .join("plans", "plans.id", "grants.plan_id")
-    .where("grants.tenant_id", tenantId)
-    .andWhere("grants.license_id", l.id)
-    .andWhere("grants.period_start", "<=", now)
-    .whereRaw("?? > ??", ["grants.period_end", "grants.period_start"])
-    .orderByRaw(
-      "CASE WHEN grants.period_end > ? THEN 1 ELSE 0 END DESC",
-      [now],
-    )
-    .orderByRaw(
-      "CASE WHEN grants.period_end > ? THEN plans.site_allowance ELSE 0 END DESC",
-      [now],
-    )
-    .orderBy("grants.period_start", "desc")
-    .orderBy("grants.paid_at", "desc")
-    .orderBy("grants.id", "desc")
-    .first("plans.id", "plans.site_allowance");
-  return grant
-    ? { ...l, plan_id: grant.id, site_allowance: grant.site_allowance }
-    : l;
+) {
+  const [result] = await effectiveLicenses([l], tx, tenantId, now);
+  return result!.license;
 }
+
 export function entitlementEnd(l: Pick<License, "provenance" | "paid_through" | "expires_at">) {
   return Number(l.provenance === "complimentary" ? l.expires_at ?? 0 : l.paid_through);
 }

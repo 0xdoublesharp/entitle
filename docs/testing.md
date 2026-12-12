@@ -51,20 +51,32 @@ node scripts/local-s3.ts up
 ```
 
 The S3 helper writes a private `integration.env`. Load it with Node to enable the
-real private-storage checks. Database tests create randomly named child databases;
-the database user needs CREATE/DROP DATABASE. Do not point test-only settings at
+real private-storage checks. After MySQL starts, read its public key from the
+fixture volume so the driver can authenticate on a fresh database. Tests create
+randomly named child databases. The database user needs CREATE/DROP DATABASE.
+Do not point test-only settings at
 production or a retained business database.
 
 ```sh
+mysql_key=$(node -p "encodeURIComponent(require('node:fs').readFileSync(process.argv[1], 'utf8'))" "${SCRATCH_ROOT:-/Volumes/Scratch/entitle}/data/mysql/public_key.pem")
 TEST_POSTGRES_DATABASE_URL=postgresql://postgres:entitle-test@127.0.0.1:55432/entitle \
-TEST_MYSQL_DATABASE_URL=mysql://root:entitle-test@127.0.0.1:53306/entitle \
+TEST_MYSQL_DATABASE_URL="mysql://root:entitle-test@127.0.0.1:53306/entitle?serverPublicKey=$mysql_key" \
   node --env-file=/Volumes/Scratch/entitle/data/local-s3/integration.env \
   scripts/coverage.ts
 ```
 
 `TEST_SAAS_DATABASE_URL` selects PostgreSQL or MySQL for suites using the shared
-isolated-database helper. Run those core suites against each engine when changing
-schema, locking or transactional behavior. Keep ordinary `DATABASE_URL` unset
+isolated-database helper. For example, set it to each disposable parent URL
+in turn and run the license, payment, privacy, and download checks.
+
+```sh
+node --test --test-concurrency=1 tests/license-management.test.ts \
+  tests/framework-publication.test.ts tests/review-billing.test.ts \
+  tests/billing-privacy.test.ts tests/bundle-payments.test.ts
+```
+
+Run the affected suites against each engine when changing schema, locking,
+or transactional behavior. Keep ordinary `DATABASE_URL` unset
 for a test run unless a specific fixture documents otherwise.
 
 `TEST_REDIS_URL` enables the real optional Redis tests. Supply an isolated local

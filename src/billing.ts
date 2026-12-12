@@ -66,12 +66,17 @@ export interface BillingPrivacyContext {
 export function reconciliationLockId(tenantId: string, subscriptionId: string) {
   return `reconcile:${hash(JSON.stringify([tenantId, subscriptionId]))}`;
 }
+// Keep multi-row statements under SQLite's compound SELECT and bind limits.
+const billingBatchSize = 100;
 async function writeInvoiceMetrics(
   tx: Tx,
   tenantId: string,
   invoices: BillingSnapshot["invoices"],
 ) {
   const turn = workerTurn();
+  // A provider page may repeat an invoice. Preserve the last observation
+  // without targeting the same row twice in a single PostgreSQL upsert.
+  const byId = new Map<string, NonNullable<BillingSnapshot["invoices"]>[number]>();
   for (const invoice of invoices ?? []) {
     turn?.work();
     check(
@@ -84,18 +89,34 @@ async function writeInvoiceMetrics(
       "billing_metrics",
       "Invalid invoice metrics.",
     );
+    byId.set(invoice.invoiceId, invoice);
+  }
+  const unique = [...byId.values()];
+  for (let i = 0; i < unique.length; i += billingBatchSize) {
     await tx("invoice_metrics")
-      .insert({
+      .insert(unique.slice(i, i + billingBatchSize).map((invoice) => ({
         tenant_id: tenantId,
         invoice_id: invoice.invoiceId,
         currency: invoice.currency,
         paid_minor: invoice.paidMinor,
         refunded_minor: invoice.refundedMinor,
-      })
+      })))
       .onConflict(["tenant_id", "invoice_id"])
       .merge(["currency", "paid_minor", "refunded_minor"]);
     turn?.work();
   }
+}
+async function existingGrantEnds(tx: Tx, tenantId: string, paid: PaidGrant[]) {
+  const turn = workerTurn();
+  const ends = new Map<string, number>();
+  for (let i = 0; i < paid.length; i += billingBatchSize) {
+    const ids = paid.slice(i, i + billingBatchSize).map((grant) => grant.id);
+    const query = tx("grants").where({ tenant_id: tenantId }).whereIn("id", ids)
+      .select("id", "period_end");
+    const rows = turn ? await turn.rows<{ id: string; period_end: number }>(query) : await query;
+    for (const row of rows) ends.set(row.id, Number(row.period_end));
+  }
+  return ends;
 }
 export class Billing {
   db: DB;
@@ -177,16 +198,20 @@ export class Billing {
           await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
           return true;
         }
-        const plansQuery = tx<Plan>("plans").where({
-          tenant_id: this.licensing.tenant.id,
-        });
-        const plans = turn ? await turn.rows<Plan>(plansQuery) : await plansQuery;
-        turn?.work(s.grants.length * Math.max(1, plans.length));
+        const plans = new Map<string, Plan>();
+        const priceIds = [...new Set(s.grants.map((grant) => grant.priceId))];
+        for (let i = 0; i < priceIds.length; i += billingBatchSize) {
+          const query = tx<Plan>("plans").where({ tenant_id: this.licensing.tenant.id })
+            .whereIn("stripe_price_id", priceIds.slice(i, i + billingBatchSize));
+          const rows = turn ? await turn.rows<Plan>(query) : await query;
+          for (const plan of rows) plans.set(plan.stripe_price_id, plan);
+        }
+        turn?.work(s.grants.length);
         const paid = s.grants.filter(
           (g) =>
             g.settled &&
             g.periodEnd >= g.periodStart &&
-            plans.some((p) => p.stripe_price_id === g.priceId),
+            plans.has(g.priceId),
         );
         const providerBinding = {
           subscription_id: s.oneTimePaymentId ? null : subscriptionId,
@@ -201,6 +226,16 @@ export class Billing {
           })
           .first();
         check(!l || l.provenance !== "complimentary", 409, "billing_provenance_conflict", "Stripe cannot reconcile complimentary entitlement.");
+        if (s.oneTimePaymentId && !s.grants.length) {
+          const checkout = s.oneTimeSession;
+          // A paid Checkout may precede complete charge evidence. Leave that
+          // event retryable and never clear an existing dispute on an empty read.
+          const expected = checkout?.paymentStatus === "paid" && checkout.priceId &&
+            (checkout.amountTotal ?? 0) > 0 && await tx("plans").where({
+              tenant_id: this.licensing.tenant.id, stripe_price_id: checkout.priceId,
+            }).first("id");
+          check(!l && !expected, 502, "billing_payment_incomplete", "The Stripe payment is not fully captured.");
+        }
         const first = paid.find((g) => g.periodEnd > g.periodStart);
         if (!l && !first) return true;
         if (!l) {
@@ -223,23 +258,11 @@ export class Billing {
             throw error;
           }
         }
-        let superseded = false;
-        if (!l) {
-          // Once a renewal replaces the provider binding, the old grants
-          // still identify prior payments and prevent a replay from issuing
-          // a second key or modifying the renewed entitlement.
-          for (const grant of paid) {
-            turn?.work();
-            if (await tx("grants")
-              .where({ tenant_id: this.licensing.tenant.id, id: grant.id })
-              .first("id")) {
-              superseded = true;
-              break;
-            }
-          }
-        }
         await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
-        if (superseded) return true;
+        // Old grants still identify superseded payments after a renewal.
+        // Never issue a second key or change the renewed entitlement on replay.
+        let existing = l ? undefined : await existingGrantEnds(tx, this.licensing.tenant.id, paid);
+        if (existing?.size) return true;
         let c = await tx<Customer>("customers")
           .where({
             tenant_id: this.licensing.tenant.id,
@@ -278,7 +301,7 @@ export class Billing {
           }
         }
         let renewed = false;
-        const firstPlan = first && plans.find((p) => p.stripe_price_id === first.priceId);
+        const firstPlan = first && plans.get(first.priceId);
         if (!l && firstPlan && s.renewLicenseId) {
           const target = await tx<License>("licenses")
             .where({ tenant_id: this.licensing.tenant.id, id: s.renewLicenseId })
@@ -324,27 +347,26 @@ export class Billing {
         await tx("licenses")
           .where({ tenant_id: this.licensing.tenant.id, id: l.id })
           .increment("lock_version", 1);
-        for (const invoiceId of s.unsettledInvoiceIds ?? []) {
-          turn?.work();
-          await tx("grants").where({
-            tenant_id: this.licensing.tenant.id,
-            license_id: l.id,
-            invoice_id: invoiceId,
-          }).delete();
+        const unsettled = s.unsettledInvoiceIds ?? [];
+        for (let i = 0; i < unsettled.length; i += billingBatchSize) {
+          const batch = unsettled.slice(i, i + billingBatchSize);
+          turn?.work(batch.length);
+          await tx("grants")
+            .where({ tenant_id: this.licensing.tenant.id, license_id: l.id })
+            .whereIn("invoice_id", batch).delete();
         }
+        existing ??= await existingGrantEnds(tx, this.licensing.tenant.id, paid);
         for (const g of paid) {
-          turn?.work(Math.max(1, plans.length));
-          const p = plans.find((p) => p.stripe_price_id === g.priceId)!;
+          turn?.work();
+          const p = plans.get(g.priceId)!;
           check(
             p.product_id === l.product_id,
             409,
             "billing_product_conflict",
             "A subscription cannot move across products.",
           );
-          const existing = await tx("grants")
-            .where({ tenant_id: this.licensing.tenant.id, id: g.id })
-            .first();
-          if (!existing)
+          const previousEnd = existing.get(g.id);
+          if (previousEnd === undefined)
             await tx("grants").insert({
               tenant_id: this.licensing.tenant.id,
               id: g.id,
@@ -355,36 +377,37 @@ export class Billing {
               period_end: g.periodEnd,
               paid_at: g.paidAt,
             });
-          else if (Number(existing.period_end) !== g.periodEnd)
+          else if (previousEnd !== g.periodEnd)
             await tx("grants").where({
               tenant_id: this.licensing.tenant.id,
               license_id: l.id,
               id: g.id,
               invoice_id: g.invoiceId,
             }).update({ period_end: g.periodEnd });
+          existing.set(g.id, g.periodEnd);
         }
-        type GrantProjection = { id: string; plan_id: string; period_end: number };
+        type GrantProjection = { plan_id: string; period_end: number; site_allowance: number };
         // Keep fully credited rows as evidence without extending paid access.
         const grantsQuery = tx("grants")
-          .where({ tenant_id: this.licensing.tenant.id, license_id: l.id })
+          .join("plans", function () {
+            this.on("plans.tenant_id", "grants.tenant_id").andOn("plans.id", "grants.plan_id");
+          })
+          .where({ "grants.tenant_id": this.licensing.tenant.id, license_id: l.id })
           .whereRaw("?? > ??", ["period_end", "period_start"])
           .orderBy("period_start", "desc")
           .orderBy("paid_at", "desc")
-          .orderBy("id", "desc")
-          .select<GrantProjection[]>("id", "plan_id", "period_end");
+          .orderBy("grants.id", "desc")
+          .select<GrantProjection[]>("grants.plan_id", "grants.period_end", "plans.site_allowance");
         const grants = turn
           ? await turn.rows<GrantProjection>(grantsQuery)
           : await grantsQuery;
-        turn?.work(grants.length + plans.length);
+        turn?.work(grants.length);
         const current = grants[0];
-        const p = current
-          ? plans.find((p) => p.id === current.plan_id)
-          : undefined;
         const projected = await this.licensing.effective(
           {
             ...l,
-            plan_id: p?.id ?? l.plan_id,
-            site_allowance: p?.site_allowance ?? l.site_allowance,
+            plan_id: current?.plan_id ?? l.plan_id,
+            site_allowance: current?.site_allowance ?? l.site_allowance,
           },
           tx,
         );
@@ -636,20 +659,31 @@ export class Billing {
     );
   }
   async enqueueReconcile(subscriptionIds: string[]) {
-    for (const subscriptionId of new Set(subscriptionIds))
+    const tenantId = this.licensing.tenant.id;
+    const targets = [...new Set(subscriptionIds)];
+    // Eleven columns per row. Keep each statement below 999 SQLite bindings
+    // and release the tenant's work lock between batches for incoming events.
+    const batchSize = 80;
+    for (let i = 0; i < targets.length; i += batchSize) {
+      const batch = targets.slice(i, i + batchSize).map((subscriptionId) => ({
+        subscriptionId, id: `reconcile:${hash(subscriptionId)}`,
+      }));
       await this.db.transaction(async (tx) => {
         // Serialize scheduling with worker claims on all supported engines.
         // Keep one reusable job without changing pending retries, live leases,
         // or resource-limit holds that require explicit operator recovery.
-        await lock(tx, "work", this.licensing.tenant.id);
-        const id = `reconcile:${hash(subscriptionId)}`;
-        const existing = await tx("work")
-          .where({ tenant_id: this.licensing.tenant.id, id })
-          .first();
-        if (existing && (["pending", "running"].includes(existing.state) ||
-          (existing.state === "failed" && existing.last_error === "resource_limit"))) return;
-        const row = {
-          tenant_id: this.licensing.tenant.id,
+        await lock(tx, "work", tenantId);
+        const existing = await tx<Job>("work")
+          .where({ tenant_id: tenantId })
+          .whereIn("id", batch.map(({ id }) => id))
+          .select("id", "state", "last_error")
+          .forUpdate();
+        const keep = new Set(existing.filter((job) =>
+          job.state === "pending" || job.state === "running" ||
+          (job.state === "failed" && job.last_error === "resource_limit")
+        ).map((job) => job.id));
+        const rows = batch.filter(({ id }) => !keep.has(id)).map(({ subscriptionId, id }) => ({
+          tenant_id: tenantId,
           id,
           kind: "reconcile",
           payload: seal({ subscriptionId }, this.licensing.secret),
@@ -660,12 +694,10 @@ export class Billing {
           lease_until: 0,
           lease_owner: null,
           last_error: null,
-        };
-        if (existing)
-          await tx("work")
-            .where({ tenant_id: this.licensing.tenant.id, id })
-            .update(row);
-        else await tx("work").insert(row);
+        }));
+        if (rows.length)
+          await tx("work").insert(rows).onConflict(["tenant_id", "id"]).merge();
       });
+    }
   }
 }

@@ -536,6 +536,28 @@ test("completed scoped subscription reconciliation skips provider reads for dele
     ),
     false,
   );
+  await f.db("account_closures").update({ status: "completed" });
+  await f.db("licenses").where({ id: "license" }).update({
+    subscription_id: null, one_time_payment_id: "cs_closed", billing_status: "lifetime",
+  });
+  const payment = "one_time:cs_closed";
+  await billing.reconcile(payment);
+  const price = { tenant_id: "primary", stripe_price_id: "price_bundle", unit_amount: 2500, currency: "usd" };
+  await f.db("bundle_offers").insert({
+    ...price, id: "offer", slug: "duo", name: "Duo", description: "", status: "archived",
+    rules: "{}", revision: 1, updated_at: 1,
+  });
+  await f.db("bundle_orders").insert({
+    ...price, id: "order", offer_id: "offer", offer_name: "Duo", customer_id: "closed",
+    request_id: "redacted", request_hash: "b".repeat(64), stripe_live_mode: 0,
+    stripe_session_id: "cs_bundle_closed", status: "refunded", created_at: 1, updated_at: 1,
+  });
+  const bundle = "one_time:cs_bundle_closed";
+  await billing.reconcile(bundle);
+  await billing.enqueueReconcile([payment, bundle]);
+  for (let i = 0; i < 2; i++)
+    await billing.run(async () => null, { maxRequests: 1 });
+  assert.deepEqual(await f.db("work").where({ kind: "reconcile" }).pluck("state"), ["sent", "sent"]);
 });
 
 test("legacy attribution upgrade validates every scoped receipt atomically, never guesses missing evidence", async (t) => {

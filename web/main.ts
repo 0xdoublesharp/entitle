@@ -178,6 +178,11 @@ export function mountCustomerApp(
       const catalogLoading = ref(true);
       const sessionError = ref("");
       const catalogError = ref("");
+      const availableBundle = computed(() =>
+        billingAvailable.value && !catalogError.value
+          ? currentBundle.value
+          : undefined,
+      );
       const error = ref("");
       const notice = ref("");
       const busy = ref("");
@@ -255,6 +260,12 @@ export function mountCustomerApp(
             license.id === renewLicenseId.value && renewalProduct(license),
         ),
       );
+      const buyerEmail = computed(
+        () => account.value?.customer.email ?? checkoutEmail.value,
+      );
+      const planEmail = computed(() =>
+        renewingLicense.value ? buyerEmail.value : checkoutEmail.value,
+      );
       const checkoutProducts = computed(() =>
         products.value.filter(
           (product) =>
@@ -290,10 +301,25 @@ export function mountCustomerApp(
         run: () => Promise<void>;
       } | null>(null);
 
+      const clearBuyer = () => {
+        account.value = null;
+        api.csrfToken = "";
+        privacyOpen.value = false;
+        confirmation.value = null;
+        newKey.value = null;
+        email.value = "";
+        loginSentTo.value = "";
+        checkoutEmail.value = "";
+        renewLicenseId.value = "";
+        bundleAttempts.clear();
+        closeCheckout();
+      };
       const fetchAccount = async () => {
         sessionError.value = "";
+        const previous = account.value;
         try {
           const value = await api.get<Account>("/me");
+          if (account.value !== previous) return;
           const address = value.customer.email;
           if (
             typeof address !== "string" ||
@@ -302,23 +328,18 @@ export function mountCustomerApp(
           ) {
             throw new Error("Invalid account response.");
           }
-          if (account.value && account.value.customer.id !== value.customer.id) {
-            bundleAttempts.clear();
-            privacyOpen.value = false;
-            newKey.value = null;
-            closeCheckout();
-          }
+          if (previous && previous.customer.id !== value.customer.id)
+            clearBuyer();
+          if (
+            !account.value ||
+            checkoutEmail.value === account.value.customer.email
+          )
+            checkoutEmail.value = address;
           api.csrfToken = value.csrfToken;
           account.value = value;
-          checkoutEmail.value = address;
         } catch (failure) {
           if (failure instanceof ApiError && failure.status === 401) {
-            if (account.value) bundleAttempts.clear();
-            account.value = null;
-            privacyOpen.value = false;
-            api.csrfToken = "";
-            newKey.value = null;
-            closeCheckout();
+            if (account.value) clearBuyer();
           } else if (account.value) {
             error.value = errorMessage(failure);
           } else {
@@ -351,7 +372,9 @@ export function mountCustomerApp(
           } else if (currentBundle.value.revision !== olderOffer?.revision) {
             selectBundle(currentBundle.value.id);
           }
-          const plans = products.value.flatMap((product) => product.plans);
+          const plans = checkoutProducts.value.flatMap(
+            (product) => product.plans,
+          );
           if (!plans.some((plan) => plan.id === selectedPlan.value))
             selectedPlan.value =
               plans.find((plan) => plan.id === query.get("plan"))?.id ??
@@ -379,15 +402,10 @@ export function mountCustomerApp(
           if (
             expireSessionOnUnauthorized &&
             failure instanceof ApiError &&
-            failure.status === 401
-          ) {
-            bundleAttempts.clear();
-            account.value = null;
-            privacyOpen.value = false;
-            api.csrfToken = "";
-            newKey.value = null;
-            closeCheckout();
-          }
+            failure.status === 401 &&
+            account.value
+          )
+            clearBuyer();
         } finally {
           busy.value = "";
         }
@@ -406,13 +424,7 @@ export function mountCustomerApp(
           async () => {
             await api.post("/auth/consume", { token: loginToken.value }, false);
             loginToken.value = null;
-            newKey.value = null;
-            account.value = null;
-            privacyOpen.value = false;
-            api.csrfToken = "";
-            checkoutEmail.value = "";
-            bundleAttempts.clear();
-            closeCheckout();
+            clearBuyer();
             await fetchAccount();
             if (account.value) notice.value = "You are signed in.";
           },
@@ -421,13 +433,7 @@ export function mountCustomerApp(
       const logout = () =>
         void run("logout", async () => {
           await api.post("/auth/logout", {});
-          account.value = null;
-          privacyOpen.value = false;
-          api.csrfToken = "";
-          newKey.value = null;
-          checkoutEmail.value = "";
-          bundleAttempts.clear();
-          closeCheckout();
+          clearBuyer();
           notice.value = "You are signed out.";
         });
       const beginCheckout = (purchase: CheckoutPurchase) =>
@@ -446,10 +452,17 @@ export function mountCustomerApp(
           } catch (failure) {
             if (revision !== checkoutRevision) return;
             closeCheckout();
-            if (purchase.bundle && failure instanceof ApiError) {
-              if (failure.code === "bundle_offer_changed") {
+            if (failure instanceof ApiError) {
+              if (
+                failure.code === "bundle_offer_changed" ||
+                failure.code === "plan_archived" ||
+                failure.code === "not_found"
+              ) {
                 await fetchCatalog();
-              } else if (failure.code === "bundle_checkout_expired") {
+              } else if (
+                purchase.bundle &&
+                failure.code === "bundle_checkout_expired"
+              ) {
                 bundleAttempts.delete(purchase.bundle.attemptKey);
               } else if (
                 failure.code === "bundle_checkout_complete" && account.value
@@ -468,8 +481,7 @@ export function mountCustomerApp(
             closeCheckout();
             window.location.assign(result.url);
           } else {
-            if (purchase.bundle)
-              document.getElementById("payment-title")?.focus();
+            document.getElementById("payment-title")?.focus();
             void payment.start(
               result,
               document.getElementById("stripe-payment")!,
@@ -485,7 +497,7 @@ export function mountCustomerApp(
           .find((item) => item.id === selectedPlan.value);
         if (!plan) return;
         const promo = promotionCode.value.trim();
-        const address = checkoutEmail.value.trim();
+        const address = planEmail.value.trim();
         const renewal = planInterval(plan).renewal;
         beginCheckout({
           path: "/checkout",
@@ -507,7 +519,7 @@ export function mountCustomerApp(
       };
       const checkoutBundle = (event: Event) => {
         event.preventDefault();
-        const offer = currentBundle.value;
+        const offer = availableBundle.value;
         if (!offer || loading.value || checkoutOpen.value || interactionBusy())
           return;
         const picked = new Set(selectedBundleProducts.value);
@@ -519,7 +531,7 @@ export function mountCustomerApp(
           )
         )
           return;
-        const address = checkoutEmail.value.trim();
+        const address = buyerEmail.value.trim();
         const productIds = selected.map(({ id }) => id);
         const attemptKey = JSON.stringify([
           account.value?.customer.id,
@@ -647,6 +659,7 @@ export function mountCustomerApp(
                   `${state.amount} ${state.currency.toUpperCase()}`,
                 ),
                 h("p", purchase.terms),
+                h("p", { class: "account-email" }, `Purchase for ${purchase.email}`),
               ]),
             state.phase === "loading" &&
               h("p", { role: "status" }, "Loading secure payment form…"),
@@ -692,7 +705,7 @@ export function mountCustomerApp(
                     class: "payment-form",
                     onSubmit: (event: Event) => {
                       event.preventDefault();
-                      void payment.confirm();
+                      if (!interactionBusy()) void payment.confirm();
                     },
                   },
                   [
@@ -709,7 +722,10 @@ export function mountCustomerApp(
                       "button",
                       {
                         type: "submit",
-                        disabled: state.phase !== "ready" || !state.canConfirm,
+                        disabled:
+                          interactionBusy() ||
+                          state.phase !== "ready" ||
+                          !state.canConfirm,
                       },
                       [
                         icon(icons.card),
@@ -1166,7 +1182,7 @@ export function mountCustomerApp(
               ],
             ),
             h("nav", { "aria-label": "Main navigation" }, [
-              offers.value.length > 0 && h("a", { href: "#bundles" }, "Bundles"),
+              availableBundle.value && h("a", { href: "#bundles" }, "Bundles"),
               h("a", { href: "#plans" }, "Plans"),
               account.value
                 ? button(
@@ -1356,11 +1372,7 @@ export function mountCustomerApp(
                                     run,
                                   };
                                 },
-                                onExpired: () => {
-                                  account.value = null;
-                                  privacyOpen.value = false;
-                                  api.csrfToken = "";
-                                },
+                                onExpired: clearBuyer,
                               }),
                           ],
                         ),
@@ -1479,11 +1491,10 @@ export function mountCustomerApp(
                         ),
                       ],
                     ),
-            billingAvailable.value &&
-              currentBundle.value &&
+            availableBundle.value &&
               renderBundlePicker({
                 offers: offers.value,
-                offer: currentBundle.value,
+                offer: availableBundle.value,
                 selection: selectedBundleProducts.value,
                 ownedProducts: new Set(
                   account.value?.licenses
@@ -1491,7 +1502,8 @@ export function mountCustomerApp(
                     .map((license) => license.product_id),
                 ),
                 search: bundleSearch.value,
-                checkoutEmail: checkoutEmail.value,
+                checkoutEmail: buyerEmail.value,
+                signedIn: !!account.value,
                 disabled:
                   loading.value ||
                   catalogLoading.value ||
@@ -1679,7 +1691,8 @@ export function mountCustomerApp(
                                       autocomplete: "email",
                                       required: true,
                                       placeholder: "you@example.com",
-                                      value: checkoutEmail.value,
+                                      value: planEmail.value,
+                                      readOnly: !!renewingLicense.value,
                                       onInput: (event: Event) => {
                                         checkoutEmail.value = (
                                           event.target as HTMLInputElement

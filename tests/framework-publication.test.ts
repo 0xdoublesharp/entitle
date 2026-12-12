@@ -147,6 +147,36 @@ test("artifact reads and latest selection fail closed across tenants and retain 
   assert.equal(await service.latest("p"), undefined);
 });
 
+test("native latest skips releases for other targets without a query per version", async (t) => {
+  const service = await artifacts();
+  const first = await service.publish(await publication());
+  for (let minor = 1; minor <= 8; minor++)
+    await service.publish(
+      await publication({ target: "darwin-arm64", version: `1.${minor}.0` }),
+    );
+  let queries = 0;
+  const count = () => {
+    queries++;
+  };
+  db.on("query", count);
+  t.after(() => {
+    db.removeListener("query", count);
+  });
+  const latest = await service.latest("p", "linux-x64");
+  assert.equal(latest?.release.id, first.release.id);
+  assert.deepEqual(
+    latest?.assets.map((asset) => asset.id),
+    [first.asset.id],
+  );
+  const fallbackQueries = queries;
+  queries = 0;
+  assert.equal(await service.latest("p", "missing"), undefined);
+  assert.deepEqual(
+    { fallbackQueries, missingQueries: queries },
+    { fallbackQueries: 3, missingQueries: 1 },
+  );
+});
+
 test("native latest rechecks withdrawal before returning the winning release", async (t) => {
   const service = await artifacts();
   const previous = await service.publish(

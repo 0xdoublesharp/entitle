@@ -670,10 +670,20 @@ interface CustomerBundleOrder {
   attempt_started_at: number | string | null;
   created_at: number | string;
 }
+function checkoutReferences(sessionId: string | null | undefined): string[] {
+  return sessionId ? [sessionId, `one_time:${sessionId}`] : [];
+}
+function licenseReferences(licenses: License[]): string[] {
+  return licenses.flatMap((license) => [
+    license.id,
+    ...(license.subscription_id ? [license.subscription_id] : []),
+    ...checkoutReferences(license.one_time_payment_id),
+  ]);
+}
 function bundleReferences(orders: CustomerBundleOrder[]): string[] {
   return orders.flatMap((order) => [
     order.id,
-    ...(order.stripe_session_id ? [order.stripe_session_id, `one_time:${order.stripe_session_id}`] : []),
+    ...checkoutReferences(order.stripe_session_id),
     ...(order.stripe_payment_intent_id ? [order.stripe_payment_intent_id] : []),
   ]);
 }
@@ -842,7 +852,7 @@ export async function completedCustomerClosure(
   });
 }
 
-/** A transferred closed subscription needs no provider snapshot, even if Stripe deleted its customer. */
+/** Closed purchases need no provider snapshot, even if Stripe deleted the customer. */
 export async function completedSubscriptionClosure(
   db: DB | Tx,
   tenantId: string,
@@ -851,13 +861,20 @@ export async function completedSubscriptionClosure(
   stripeLiveMode: boolean,
 ) {
   const turn = workerTurn();
+  // Each provider ID has a unique tenant-scoped index. A bundle's Checkout
+  // binding lives on its order rather than on each of the issued licenses.
+  const sessionId = subscriptionId.startsWith("one_time:")
+    ? subscriptionId.slice("one_time:".length) : undefined;
+  const binding = db("licenses").select("tenant_id", "customer_id").where({
+    tenant_id: tenantId,
+    ...(sessionId ? { one_time_payment_id: sessionId } : { subscription_id: subscriptionId }),
+  });
+  if (sessionId)
+    binding.unionAll(db("bundle_orders").select("tenant_id", "customer_id")
+      .where({ tenant_id: tenantId, stripe_session_id: sessionId }));
   if (turn) {
-    // This unique lookup avoids traversing another subscription's closure or
-    // license history before applying the receipt bound.
     const licenses = await turn.rows<{ customer_id: string }>(
-      db("licenses")
-        .where({ tenant_id: tenantId, subscription_id: subscriptionId })
-        .select("customer_id"),
+      db.from(binding.as("binding")).select("customer_id"),
     );
     turn.work();
     const license = licenses[0];
@@ -927,16 +944,15 @@ export async function completedSubscriptionClosure(
         .andOn("closure.customer_id", "receipt.customer_id")
         .andOn("closure.id", "receipt.request_id");
     })
-    .join("licenses as license", function () {
-      this.on("license.tenant_id", "closure.tenant_id").andOn(
-        "license.customer_id",
+    .join(binding.as("binding"), function () {
+      this.on("binding.tenant_id", "closure.tenant_id").andOn(
+        "binding.customer_id",
         "closure.customer_id",
       );
     })
     .where({
       "closure.tenant_id": tenantId,
       "closure.status": "completed",
-      "license.subscription_id": subscriptionId,
     })
     .select("receipt.*");
   for (const row of rows) {
@@ -1244,9 +1260,7 @@ export class CustomerAccounts {
       const references = new Set([
         customer.id,
         customer.email,
-        ...licenses.flatMap((l) =>
-          l.subscription_id ? [l.id, l.subscription_id] : [l.id],
-        ),
+        ...licenseReferences(licenses),
         ...grants.map((g) => g.invoice_id as string),
         ...bundleReferences(orders),
       ]);
@@ -1627,9 +1641,7 @@ export class CustomerAccounts {
     const references = new Set([
       customerId,
       customer.email,
-      ...licenses.flatMap((l) =>
-        l.subscription_id ? [l.id, l.subscription_id] : [l.id],
-      ),
+      ...licenseReferences(licenses),
       ...grants.map((g) => g.invoice_id as string),
       ...ownedInstallations.map((i) => i.id as string),
       ...bundleReferences(orders),

@@ -34,6 +34,7 @@ import { up as policySchema } from "../src/migrations/021_auth_capabilities.ts";
 import { up, down } from "../src/migrations/009_accounts.ts";
 import { up as complimentarySchema } from "../src/migrations/014_complimentary_licenses.ts";
 import { up as continuationSchema } from "../src/migrations/016_worker_continuations.ts";
+import { up as lifetimeSchema } from "../src/migrations/023_licensing_commerce_growth.ts";
 import { up as bundleSchema } from "../src/migrations/024_bundle_offers.ts";
 
 async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
@@ -881,6 +882,37 @@ test("customer export includes the buyer's bundle orders and closure waits for p
   );
   assert.equal((await f.db("bundle_orders").where({ tenant_id, id: order }).first()).attempt_params, null);
   assert.equal((await f.db("bundle_orders").where({ tenant_id, id: unopened }).first()).status, "failed");
+});
+
+test("closure includes lifetime Checkout events and queued payment reconciliation in its review", async (t) => {
+  const f = await fixture(t);
+  await lifetimeSchema(f.db);
+  await license(f, {
+    subscription_id: null, one_time_payment_id: "cs_lifetime", billing_status: "lifetime", revoked: 1,
+  });
+  await f.db("customers").where({ id: "buyer" }).update({ stripe_id: "cus_buyer" });
+  await f.db("billing_events").insert({
+    tenant_id: "primary", id: "evt_lifetime", type: "checkout.session.completed",
+    payload: seal({ data: { object: { id: "cs_lifetime" } } }, f.config.secret),
+    received_at: 1, processed_at: 2,
+  });
+  await f.db("work").insert(["cs_lifetime", "cs_other"].map((id) => ({
+    tenant_id: "primary", id, kind: "reconcile", created_at: 1, state: "pending",
+    payload: seal({ subscriptionId: `one_time:${id}` }, f.config.secret),
+  })));
+  const request = (await f.post("/closure", {}, "buyer-session", false)).json().request;
+  const inspection = await f.customers.inspectClosure("buyer", request.id);
+  assert.deepEqual(inspection.blockerRecords.work, ["cs_lifetime"]);
+  assert.deepEqual(inspection.blockerRecords.billing_events, ["evt_lifetime"]);
+  await f.db("work").where({ id: "cs_lifetime" }).update({ state: "sent" });
+  await f.customers.reconcileClosure("buyer", request.id, "operator", {
+    ...closureApproval, reference: "lifetime-closure", stripeCustomerId: "cus_buyer",
+    eventIds: ["evt_lifetime"], workIds: ["cs_lifetime"], auditIds: [], outgoingEventIds: [],
+  });
+  assert.equal((await f.db("work").where({ id: "cs_lifetime" }).first()).payload, "{}");
+  assert.equal((await f.db("work").where({ id: "cs_other" }).first()).state, "pending");
+  assert.equal((await f.db("billing_events").first()).payload, "{}");
+  assert.equal((await f.customers.approveClosure("buyer", request.id, "operator", closureApproval)).status, "completed");
 });
 
 test("complimentary customer export preserves entitlement and closure scrubs private seller notes without a subscription", async (t) => {

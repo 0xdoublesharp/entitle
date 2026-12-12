@@ -336,6 +336,20 @@ test("immutable asset upload, generic feed and authenticated single ranges prese
   );
   assert.equal(activated.statusCode, 200, activated.body);
   const headers = { authorization: `Bearer ${activated.json().token}` };
+  const filename = "a".repeat(196) + ".bin";
+  const longName = await upload({ target: "long-name", filename });
+  assert.equal(longName.statusCode, 200, longName.body);
+  const longFeed = await f.app.inject({
+    url: `${prefix}/updates/generic/generic-product/long-name`,
+    headers,
+  });
+  assert.equal(longFeed.statusCode, 200, longFeed.body);
+  const download = new URL(longFeed.json().assets[0].url).pathname;
+  assert.ok(download.endsWith(`/${filename}`));
+  const file = await f.app.inject({ url: download, headers });
+  assert.equal(file.statusCode, 200, file.body);
+  assert.deepEqual(file.rawPayload, bytes);
+  assert.equal((await f.app.inject(download)).statusCode, 401);
   const feed = await f.app.inject({
     url: `${prefix}/updates/generic/generic-product/portable`,
     headers,
@@ -367,9 +381,16 @@ test("immutable asset upload, generic feed and authenticated single ranges prese
     `${prefix}/packages/generic-product/assets/${asset.id}/bundle.bin`,
   );
   assert.equal((await f.app.inject(url)).statusCode, 401);
+  const queries: string[] = [];
+  const countQuery = ({ sql }: { sql: string }) => queries.push(sql);
+  f.db.on("query", countQuery);
   const full = await f.app.inject({ url, headers });
+  f.db.removeListener("query", countQuery);
   assert.equal(full.statusCode, 200, full.body);
   assert.deepEqual(full.rawPayload, bytes);
+  const projections = queries.filter((sql) => /\bgrants\b/i.test(sql));
+  t.diagnostic(`Native download: ${queries.length} queries, ${projections.length} grant projections`);
+  assert.ok(projections.length <= 1, "resolve the paid plan at most once per download");
   for (const [range, expected] of [
     ["bytes=0-7", bytes.subarray(0, 8)],
     ["bytes=9-", bytes.subarray(9)],

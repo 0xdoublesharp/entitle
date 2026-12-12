@@ -152,6 +152,37 @@ test("Confirmation prevents duplicates and distinguishes pending from completed 
     assert.deepEqual(f.events, ["mount", "destroy"]);
   }
 });
+test("a completed checkout reported on load or by Stripe events retires the payment form", async () => {
+  for (const source of ["load", "change", "confirming"]) {
+    const f = fixture();
+    const completed: CheckoutSession = {
+      ...session(),
+      status: {
+        type: "complete",
+        paymentStatus: source === "change" ? "unpaid" : "paid",
+      },
+    };
+    if (source === "load") f.actions.getSession = () => completed;
+    await f.controller.start(details(), f.container, "buyer@example.test");
+    if (source === "confirming") {
+      const pending =
+        deferred<Awaited<ReturnType<CheckoutActions["confirm"]>>>();
+      f.actions.confirm = () => pending.promise;
+      const confirming = f.controller.confirm();
+      f.change(completed);
+      pending.reject(Error("Response lost."));
+      await confirming;
+    } else if (source === "change") f.change(completed);
+    assert.equal(
+      f.controller.state.phase,
+      source === "change" ? "pending" : "complete",
+    );
+    assert.equal(f.controller.state.amount, "$120.00");
+    assert.equal(f.controller.state.canConfirm, false);
+    assert.equal(f.controller.state.error, "");
+    assert.deepEqual(f.events, ["mount", "destroy"]);
+  }
+});
 test("Payment validation and transport failures remain retryable", async () => {
   const f = fixture();
   await f.controller.start(details(), f.container, "buyer@example.test");
@@ -373,4 +404,24 @@ test("plan prices follow Stripe's minor-unit encoding rather than Intl display d
   ] as const)
     // Intl separates currency codes from amounts with a no-break space.
     assert.equal(price(amount, currency), `${expected} / month`, currency);
+});
+
+test("a large international catalog keeps currencies and billing terms distinct when revisited", () => {
+  const currencies = [
+    "USD", "CAD", "MXN", "BRL", "PEN", "DOP", "UYU", "ARS",
+    "GBP", "EUR", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK",
+    "RON", "TRY", "GEL", "RSD", "AED", "QAR", "SAR", "ILS",
+    "ZAR", "EGP", "MAD", "KES", "GHS", "NGN", "INR", "PKR",
+    "THB", "MYR", "PHP", "SGD", "HKD", "CNY", "AUD", "NZD",
+  ];
+  for (const currency of currencies) {
+    const expected = (19.95).toLocaleString("en-US", { style: "currency", currency });
+    assert.equal(
+      planPrice({ unit_amount: 1995, currency, billing_interval: "month" }),
+      `${expected} / month`,
+      currency,
+    );
+  }
+  assert.equal(planPrice({ unit_amount: 19900, currency: "usd", billing_interval: "year" }), "$199 / year");
+  assert.equal(planPrice({ unit_amount: 39900, currency: "nzd", billing_interval: "lifetime" }), "NZ$399 one-time");
 });

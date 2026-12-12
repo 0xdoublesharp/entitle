@@ -1,9 +1,9 @@
 import type { DB, License, Plan, Tenant } from "./db.ts";
 import { check } from "./errors.ts";
-import { effectiveLicense, entitlementEnd, installationExempt, productActivationKind } from "./licensing.ts";
+import { effectiveLicenses, entitlementEnd, installationExempt, productActivationKind } from "./licensing.ts";
 
-async function loadLicenseMetrics(db: DB, tenantId: string, now: number, exemptSuffixes: readonly string[]) {
-  const licenses = await db<License>("licenses").where({ tenant_id: tenantId });
+async function loadLicenseMetrics(db: DB, tenantId: string, now: number, exemptSuffixes: readonly string[], projected?: License[]) {
+  const licenses = projected ?? await db<License>("licenses").where({ tenant_id: tenantId });
   const installationRows = await db("installations")
     .join("licenses", function () { this.on("licenses.id", "=", "installations.license_id").andOn("licenses.tenant_id", "=", "installations.tenant_id"); })
     .join("products", function () { this.on("products.id", "=", "licenses.product_id").andOn("products.tenant_id", "=", "licenses.tenant_id"); })
@@ -13,11 +13,10 @@ async function loadLicenseMetrics(db: DB, tenantId: string, now: number, exemptS
     ...installation,
     exempt: installationExempt(installation.site_url, productActivationKind(installation), exemptSuffixes),
   }));
-  const entitled = new Map<string, License>();
-  for (const license of licenses) {
-    if (entitlementEnd(license) > now && !license.revoked && !license.refund_revoked && !license.suspended)
-      entitled.set(license.id, await effectiveLicense(license, db, tenantId, now));
-  }
+  const active = licenses.filter((license) =>
+    entitlementEnd(license) > now && !license.revoked && !license.refund_revoked && !license.suspended);
+  const current = projected ? active : (await effectiveLicenses(active, db, tenantId, now)).map(({ license }) => license);
+  const entitled = new Map(current.map((license) => [license.id, license]));
   return { licenses, installations, entitled };
 }
 
@@ -54,7 +53,7 @@ async function summarizeAnalytics(
     if (lifetime) {
       retention.lifetimeLicenses++;
       if (product) product.lifetimeLicenses++;
-    } else if (end <= now && !license.revoked && !license.refund_revoked && !license.suspended) {
+    } else if (end > 0 && end <= now && !license.revoked && !license.refund_revoked && !license.suspended) {
       retention.expiredLicenses++;
       if (product) product.expiredLicenses++;
     }
@@ -108,9 +107,9 @@ export async function tenantMetrics(
   tenant: Tenant,
   now = Date.now(),
   exemptSuffixes: readonly string[] = [],
-  preloaded?: { products?: { id: string; name: string }[]; plans?: Plan[] },
+  preloaded?: { products?: { id: string; name: string }[]; plans?: Plan[]; effectiveLicenses?: License[] },
 ) {
-  const source = await loadLicenseMetrics(db, tenant.id, now, exemptSuffixes);
+  const source = await loadLicenseMetrics(db, tenant.id, now, exemptSuffixes, preloaded?.effectiveLicenses);
   const { licenses, installations, entitled } = source;
   const releases = await db("releases").where({ tenant_id: tenant.id });
   const reservations = await db("upload_reservations").where({ tenant_id: tenant.id });
@@ -130,7 +129,7 @@ export async function tenantMetrics(
   }
   return {
     licenses: {issued:licenses.length,entitled:entitled.size,
-      expired:licenses.filter(l=>entitlementEnd(l)<=now).length,
+      expired:licenses.filter(l=>entitlementEnd(l)>0 && entitlementEnd(l)<=now).length,
       revoked:licenses.filter(l=>l.revoked || l.refund_revoked).length,
       suspended:licenses.filter(l=>l.suspended).length},
     installations: {active:installations.length,productionActive:installations.filter(i=>!i.exempt).length,developmentActive:installations.filter(i=>i.exempt).length},

@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { DB, Tenant, License, Installation, Release, Plan } from "./db.ts";
 import type { Config } from "./config.ts";
 import type { Licenses } from "./licensing.ts";
-import { installationExempt, productActivationKind } from "./licensing.ts";
+import { effectiveLicenses, installationExempt, productActivationKind } from "./licensing.ts";
 import type { Artifacts } from "./artifacts.ts";
 import type { Releases } from "./releases.ts";
 import type { Billing } from "./billing.ts";
@@ -34,6 +34,10 @@ export const apiLimit = (max: number) => ({
 });
 const bounded = z.string().min(1).max(200),
   empty = z.object({}).strict();
+
+// Local purchases are seller fixtures. Buyers cannot start Checkout or open the portal.
+const buyerBillingConfigured = (config: Config) =>
+  !config.localBilling && stripeConfigured(config);
 
 async function checkoutIdentity(auth: Auth, req: FastifyRequest, reply: FastifyReply) {
   let customerId: string | undefined;
@@ -112,7 +116,15 @@ export async function buyerRoutes(
         }),
       );
     }
-    return { tenant: { slug: tenant.slug, name: tenant.name }, products, offers: await publicBundleOffers(db, tenant.id), billingAvailable: config.localBilling || (stripeConfigured(config) && (config.deploymentMode === "standalone" || tenant.stripe_status === "connected")), allowPromotionCodes: tenant.allow_promotion_codes === 1 };
+    return {
+      tenant: { slug: tenant.slug, name: tenant.name },
+      products,
+      offers: await publicBundleOffers(db, tenant.id),
+      billingAvailable:
+        buyerBillingConfigured(config) &&
+        (config.deploymentMode === "standalone" || tenant.stripe_status === "connected"),
+      allowPromotionCodes: tenant.allow_promotion_codes === 1,
+    };
   });
   api.post("/checkout", { config: apiLimit(10) }, async (req, reply) => {
     const { db, tenant, auth, stripe, config } = context(req);
@@ -340,8 +352,7 @@ export async function buyerRoutes(
         licenses: [],
       };
     const licenses = [];
-    const effectiveRows: License[] = [];
-    for (const row of rows) effectiveRows.push(await licensing.effective(row));
+    const effectiveRows = await effectiveLicenses(rows, db, tenant.id, licensing.now());
     // Read metadata after projection so concurrently added paid plans are present.
     // Subqueries keep parameter counts bounded even for accounts with many licenses.
     const products = new Map(
@@ -413,7 +424,7 @@ export async function buyerRoutes(
       release.assets = assets.get(release.id) ?? [];
       delete release.product_id;
     }
-    for (const l of effectiveRows) {
+    for (const { license: l } of effectiveRows) {
       const product = products.get(l.product_id)!;
       const kind = productActivationKind(product);
       const plan = l.plan_id ? plans.get(l.plan_id) : undefined;
@@ -445,7 +456,7 @@ export async function buyerRoutes(
     }
     return {
       customer: { id: customer.id, email: customer.email },
-      billingAvailable: !!customer.stripe_id && (config.localBilling || stripeConfigured(config)),
+      billingAvailable: !!customer.stripe_id && buyerBillingConfigured(config),
       csrfToken,
       licenses,
     };

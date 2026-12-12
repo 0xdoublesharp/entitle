@@ -245,7 +245,7 @@ Prefix `/api/v1/tenants/:tenant/seller`. Interactive owners use seller sessions 
 | GET    | /analytics                  | `read`. Recurring revenue by currency, retention counts, and per-product license and installation metrics. |
 | GET    | /prices                     | `read`. Active merchant prices with `interval` of `month`, `year`, or `lifetime`. Local fixtures are labeled. |
 | GET    | /promotions                 | `read`. Active Stripe promotion codes for the workspace. |
-| POST   | /products                   | catalog:write; `{slug,name,framework?,frameworkConfig?,pluginBasename?,plans:[{name,siteAllowance,priceId}]}`; an existing slug updates the name and adds the listed plans, keeping existing ones |
+| POST   | /products                   | `catalog:write`. Send `{slug,name,createOnly?,framework?,frameworkConfig?,pluginBasename?,plans:[{name,siteAllowance,priceId}]}`. An existing slug updates the name and adds plans. Set `createOnly: true` to reject an existing slug with `409 product_exists`. |
 | POST   | /plans/:id/archive          | catalog:write; `{archived:boolean}`; archived plans leave the catalog and refuse new checkout (`409 plan_archived`); existing licenses are unchanged |
 | GET    | /bundle-offers              | `read`. List offers and collections for the workspace. |
 | POST   | /bundle-offers              | `catalog:write`. Create or revise a bundle offer. |
@@ -261,7 +261,7 @@ Prefix `/api/v1/tenants/:tenant/seller`. Interactive owners use seller sessions 
 | POST   | /stripe/connect             | Interactive owner; `{}`; Standard OAuth URL                                                                   |
 | POST   | /platform/checkout          | Interactive owner; `{tier?:"starter"\|"pro"}`; separate SaaS subscription, defaults Starter                   |
 | POST   | /platform/portal            | Interactive owner; `{}`                                                                                       |
-| POST   | /reconcile                  | billing:reconcile; `{subscriptionId?:string}`; discovery or one subscription; no charge                       |
+| POST   | /reconcile                  | `billing:reconcile`. Send `{subscriptionId}` for one subscription or `{}` to discover subscriptions and recheck known lifetime and bundle purchases. Neither action creates a charge. |
 | GET    | /jobs                       | read; safe states/attempts/errors, no payloads                                                                |
 | POST   | /jobs/run                   | billing:reconcile; `{}`; bounded tenant work only                                                             |
 | POST   | /jobs/:table/:id/retry      | billing:reconcile; `{}`; failed work/emails in this tenant only                                               |
@@ -305,9 +305,11 @@ Edits that invalidate a published offer are refused. An offer supports up to
 ### License management and analytics
 
 `GET /licenses` accepts optional `productId`, `provenance` (`paid` or
-`complimentary`), `status` (`active`, `expiring`, `expired`, `canceled`, `revoked`,
+`complimentary`), `status` (`active`, `expiring`, `pending`, `expired`, `canceled`, `revoked`,
 `suspended`, or `lifetime`), `expiringWithinDays` (1–90), and `q` (up to 200
-characters). Set `limit` from 1 to 500 and pass `nextCursor` as `after` to fetch
+characters). Pending licenses have no access end date yet. Search matches
+customer email, product and plan names, license ID, billing status, license
+type, and internal notes. Set `limit` from 1 to 500 and pass `nextCursor` as `after` to fetch
 the next page. `GET /licenses/export` accepts the same filters and a `format` of
 `csv` or `json`. An interactive seller session or a key with `data:export` can
 download the export.

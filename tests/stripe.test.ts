@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import Stripe from "stripe";
+import { stripeApiVersion } from "../src/worker-continuation.ts";
 import { createDb, migrate, reset, type Plan } from "../src/db.ts";
 import { StripeBilling } from "../src/stripe.ts";
 import { Billing } from "../src/billing.ts";
@@ -181,7 +182,7 @@ const config = loadConfig({ DEPLOYMENT_MODE: "hosted",
 });
 const adapter = new StripeBilling(db, config, primaryTenant);
 adapter.stripe = new Stripe("sk_test_fixture", {
-  apiVersion: "2026-09-30.endive",
+  apiVersion: stripeApiVersion,
   host: "127.0.0.1",
   port,
   protocol: "http",

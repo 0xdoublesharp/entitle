@@ -279,6 +279,8 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   };
   const charge = {
     id: "ch_life",
+    currency: "usd",
+    presentment_details: { presentment_currency: "cad", presentment_amount: 39600 },
     paid: true,
     amount_captured: 29900,
     amount_refunded: 0,
@@ -313,6 +315,7 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
     customers: {
       retrieve: read(async () => ({ id: "cus_buyer", email: request.email })),
     },
+    subscriptions: { list: () => list([]) },
     invoicePayments: { list: read(() => list([])) },
     charges: {
       retrieve: read(async () => charge),
@@ -383,6 +386,11 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   const target = "one_time:cs_life";
   charge.amount_captured = 0;
   assert.equal((await source.snapshot(target)).grants.length, 0);
+  charge.amount_captured = 1;
+  assert.equal((await source.snapshot(target)).grants.length, 0);
+  const recovered = new Billing(db, licensing, source);
+  await assert.rejects(recovered.reconcile(target), { code: "billing_payment_incomplete" });
+  assert.equal((await db("licenses").where({ id }).first()).provenance, "complimentary");
   charge.amount_captured = 29900;
   session.amount_total = 0;
   assert.equal((await source.snapshot(target)).grants.length, 0);
@@ -423,15 +431,28 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   charge.disputed = true;
   await process(event("charge.dispute.created", "dp_life"));
   assert.equal((await db("licenses").where({ id }).first()).suspended, 1);
+  charge.amount_captured = 0;
+  await assert.rejects(recovered.reconcile(target), { code: "billing_payment_incomplete" });
+  assert.equal((await db("licenses").where({ id }).first()).suspended, 1);
+  charge.amount_captured = session.amount_total;
+  // Scheduled discovery must repair missed events for individual lifetime purchases
+  // as well as subscriptions and bundles.
+  const discovered = await source.subscriptionIds();
+  assert.deepEqual(discovered, [target]);
   disputeStatus = "won";
+  await recovered.enqueueReconcile(discovered);
+  await recovered.run((value) => source.resolveSubscription(value), { maxRequests: 8 });
+  assert.equal((await db("licenses").where({ id }).first()).suspended, 0);
   await process(event("charge.dispute.closed", "dp_life"));
   assert.equal((await db("licenses").where({ id }).first()).suspended, 0);
   charge.amount_refunded = 1000;
   await process(event("refund.updated", "re_life"));
   assert.equal((await db("licenses").where({ id }).first()).refund_revoked, 0);
+  assert.deepEqual(await source.subscriptionIds(), [target]);
   charge.amount_refunded = charge.amount_captured;
   await process(event("charge.refunded", charge.id));
   assert.equal((await db("licenses").where({ id }).first()).refund_revoked, 1);
+  assert.deepEqual(await source.subscriptionIds(), []);
   assert.equal(
     (await db("invoice_metrics").where({ invoice_id: "pi_life" }).first())
       .refunded_minor,
@@ -439,6 +460,34 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   );
   assert.equal((await db("grants").where({ license_id: id })).length, 1);
   assert.equal((await db("emails").where({ kind: "license_key" })).length, 1);
+});
+
+test("lifetime discovery skips only known opposite-mode sessions and preserves unknown IDs", async (t) => {
+  const db = createDb("sqlite::memory:");
+  t.after(() => db.destroy());
+  await migrate(db);
+  const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  const config = loadConfig({
+    DEPLOYMENT_MODE: "standalone", APP_SECRET: "21".repeat(32), OPERATOR_TOKEN: "x".repeat(32),
+  });
+  const source = new StripeBilling(db, config, tenant);
+  source.stripe = { subscriptions: { list: () => [] } } as unknown as Stripe;
+  await db("products").insert({ tenant_id: tenant.id, id: "p", slug: "p", name: "Product" });
+  await db("customers").insert({
+    tenant_id: tenant.id, id: "buyer", email: "buyer@example.test", stripe_id: "cus_buyer",
+  });
+  const sessions = ["cs_test_buyer", "cs_live_buyer", "cs_legacy", "csXliveYother"];
+  await db("licenses").insert(sessions.map((session) => ({
+    tenant_id: tenant.id, id: session, customer_id: "buyer", product_id: "p",
+    one_time_payment_id: session, billing_status: "lifetime", paid_through: lifetime,
+    key_hash: hash(session), site_allowance: 1, revoked: Number(session === "cs_test_buyer"),
+  })));
+  const targets = async () => (await source.subscriptionIds()).sort();
+  assert.deepEqual(await targets(), ["one_time:csXliveYother", "one_time:cs_legacy", "one_time:cs_test_buyer"]);
+  config.stripeLiveMode = true;
+  assert.deepEqual(await targets(), ["one_time:csXliveYother", "one_time:cs_legacy", "one_time:cs_live_buyer"]);
+  await db("customers").where({ id: "buyer" }).update({ stripe_id: null });
+  assert.deepEqual(await targets(), []);
 });
 
 test("portability retains lifetime checkout identity, promotion settings, and complimentary issuance history", async (t) => {

@@ -859,9 +859,18 @@ test("local operator purchases use configured plans, normalize addresses and per
     (await f.db("grants").where({ license_id: purchased.id })).length,
     1,
   );
-  const portal = await f.post("/portal", {}, await session(f));
+  const headers = await session(f);
+  const portal = await f.post("/portal", {}, headers);
   assert.equal(portal.statusCode, 503);
   assert.equal(portal.json().error.code, "local_billing");
+  const account = await f.app.inject({ url: "/api/v1/tenants/primary/me", headers });
+  assert.equal(account.statusCode, 200, account.body);
+  assert.equal(account.json().billingAvailable, false);
+  const checkout = await f.post("/checkout", { planId: plan.id, email: customer.email });
+  assert.equal(checkout.statusCode, 503, checkout.body);
+  assert.equal(checkout.json().error.code, "local_billing");
+  const catalog = await f.app.inject("/api/v1/tenants/primary/catalog");
+  assert.equal(catalog.json().billingAvailable, false);
   assert.equal((await f.post("/seller/reconcile")).statusCode, 503);
 });
 

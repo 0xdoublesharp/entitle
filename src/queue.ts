@@ -43,6 +43,7 @@ interface QueueScope {
   assertCurrent: (tx: Tx) => Promise<void>;
 }
 const queueScope = new AsyncLocalStorage<QueueScope>();
+const maxConsecutiveEvents = 3;
 
 export function queueWorkerSignal(): AbortSignal | undefined {
   return queueScope.getStore()?.signal;
@@ -91,13 +92,29 @@ export async function runQueue(
           lease_owner: null,
           last_error: "processing_failed",
         });
-      const row = await query(tx)
+      const ready = query(tx)
         .whereIn("state", ["pending", "running"])
         .andWhere("available_at", "<=", now)
-        .andWhere("lease_until", "<", now)
-        .orderBy("created_at")
-        .first();
+        .andWhere("lease_until", "<", now);
+      // The work lock serializes claims across processes. Persist the burst
+      // count because each worker turn can be handled by a different instance.
+      const burstId = `${tenantId}:event-burst`;
+      let burst = 0;
+      if (table === "work") {
+        const counter = await tx("locks").where({ id: burstId }).first("version");
+        burst = counter?.version ?? 0;
+        const preferred = burst < maxConsecutiveEvents ? "stripe_event" : "reconcile";
+        ready.orderByRaw("CASE WHEN ?? = ? THEN 0 ELSE 1 END", ["kind", preferred])
+          // A recurring hold must not jump back ahead of every waiting job.
+          .orderByRaw("CASE WHEN available_at > created_at THEN available_at ELSE created_at END");
+      }
+      const row = await ready.orderBy("created_at").first();
       if (!row) return;
+      if (table === "work") {
+        const next = row.kind === "stripe_event" ? Math.min(burst + 1, maxConsecutiveEvents) : 0;
+        if (next !== burst)
+          await tx("locks").insert({ id: burstId, version: next }).onConflict("id").merge(["version"]);
+      }
       const owner = randomUUID();
       await query(tx)
         .where({ id: row.id })

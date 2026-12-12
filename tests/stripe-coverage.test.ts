@@ -9,7 +9,7 @@ import { StripeBilling } from "../src/stripe.ts";
 import { Billing, type BillingEvent } from "../src/billing.ts";
 import { Licenses } from "../src/licensing.ts";
 import { loadConfig } from "../src/config.ts";
-import { stripeWorkerHttpClient } from "../src/worker-continuation.ts";
+import { stripeApiVersion, stripeWorkerHttpClient } from "../src/worker-continuation.ts";
 import { seal, unseal } from "../src/crypto.ts";
 
 const root = await mkdtemp(
@@ -75,7 +75,7 @@ function adapter(local = false) {
     primaryTenant,
   );
   source.stripe = new Stripe("sk_test_fixture", {
-    apiVersion: "2026-09-30.endive",
+    apiVersion: stripeApiVersion,
     host: "127.0.0.1",
     port,
     protocol: "http",

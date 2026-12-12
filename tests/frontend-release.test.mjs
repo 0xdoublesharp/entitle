@@ -631,12 +631,14 @@ test(
       };
       // These are independent test-runner processes, not children in this suite.
       delete env.NODE_TEST_CONTEXT;
-      return spawnSync("pnpm", args, {
+      const result = spawnSync("pnpm", args, {
         cwd: isolated,
         encoding: "utf8",
         timeout: 120000,
         env,
       });
+      assert.ifError(result.error);
+      return result;
     }
     const install = pnpm(
       "--filter",

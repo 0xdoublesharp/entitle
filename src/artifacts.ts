@@ -384,7 +384,15 @@ export class Artifacts {
     const eligible = this.db<Release>("releases")
       .where({ tenant_id: this.tenant.id, product_id: productId, withdrawn: 0 })
       .andWhere("published_at", "<=", Date.now());
-    const releases = await eligible.clone().select("id", "version");
+    const matchingAssets = this.db("release_assets")
+      .select("release_id")
+      .where({ tenant_id: this.tenant.id })
+      .whereRaw("?? = ??", ["release_assets.release_id", "releases.id"]);
+    if (target !== undefined) matchingAssets.andWhere({ target });
+    const releases = await eligible
+      .clone()
+      .whereExists(matchingAssets)
+      .select("id", "version");
     for (const candidate of releases.sort((a, b) =>
       semver.rcompare(a.version, b.version),
     )) {

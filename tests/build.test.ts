@@ -23,8 +23,19 @@ test("workspace owns separate server and browser dependency closures", async () 
   const server = await json("apps/server/package.json");
   const web = await json("apps/web/package.json");
   const shared = await json("packages/shared/package.json");
-  assert.equal(server.dependencies.fastify, "5.12.7");
-  assert.equal(web.dependencies.vue, "3.5.44");
+  const rootDependencies = (await json("package.json")).devDependencies;
+  const marketing = await json("apps/marketing/package.json");
+  assert.equal(server.dependencies.fastify, "5.12.9");
+  assert.equal(web.dependencies.vue, "3.5.47");
+  for (const pkg of [server, web, marketing]) {
+    for (const [name, version] of Object.entries({
+      ...pkg.dependencies,
+      ...pkg.devDependencies,
+    })) {
+      if (name !== "@entitle/shared")
+        assert.equal(version, rootDependencies[name], name);
+    }
+  }
   for (const dep of ["vue", "@stripe/stripe-js", "vite", "happy-dom"])
     assert.ok(!server.dependencies[dep] && !server.devDependencies[dep], dep);
   for (const dep of [
