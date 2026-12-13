@@ -95,7 +95,10 @@ async function fixture(t: import("node:test").TestContext, streaming = true) {
       tenant: primaryTenant,
       artifacts,
       licensing: {
-        resolve: async () => ({ license: { product_id: "p" } }),
+        resolve: async () => ({
+          license: { product_id: "p" },
+          installation: { installation_id: "streaming-device" },
+        }),
         effective: async (value: unknown) => value,
         entitled: () => enabled,
       },
@@ -195,7 +198,16 @@ test("streamed GET ranges are verified once, metered by range length, and HEAD a
     403,
   );
   f.enable(true);
-  await f.db("releases").where({ id: f.release }).update({ withdrawn: 1 });
+  await f.db("releases").where({ id: f.release }).update({ rollout_paused: 1 });
+  for (const method of ["HEAD", "GET"] as const) {
+    const response = await f.app.inject({
+      method, url: f.url, headers: { ...f.headers, range: "bytes=0-7" },
+    });
+    assert.equal(response.statusCode, 404);
+    assert.equal(response.headers["content-range"], undefined);
+  }
+  assert.deepEqual(f.receipts, [8, 5, 15]);
+  await f.db("releases").where({ id: f.release }).update({ rollout_paused: 0, withdrawn: 1 });
   assert.equal(
     (await f.app.inject({ url: f.url, headers: f.headers })).statusCode,
     404,

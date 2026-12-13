@@ -45,6 +45,7 @@ import {
 import { frameworks, validateFrameworkConfig, type Framework } from "./frameworks.ts";
 import { bundleProductIdsSchema, bundleRulesSchema, validateBundleRules } from "./bundle-offers.ts";
 import { LIFETIME_PAID_THROUGH } from "./licensing.ts";
+import { releaseChannelSchema } from "./release-channels.ts";
 
 const uuid = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const identifier = z
@@ -104,6 +105,7 @@ const shapes = {
       site_allowance: number,
       stripe_price_id: identifier,
       ...planCatalog,
+      features: text.nullable().default(null),
     })
     .strict(),
   bundle_collections: z.object({
@@ -160,6 +162,7 @@ const shapes = {
       refund_revoked: flag,
       suspended: flag,
       lock_version: number,
+      feature_overrides: text.nullable().default(null),
     })
     .strict(),
   bundle_orders: z.object({
@@ -216,6 +219,8 @@ const shapes = {
       token_hash: checksum,
       token_cipher: text,
       label: z.string().max(200).nullable(),
+      channel: releaseChannelSchema.default("mainline"),
+      current_version: z.string().max(60).nullable().default(null),
     })
     .strict(),
   releases: z
@@ -233,6 +238,9 @@ const shapes = {
       min_php: z.string().max(60),
       min_free: z.string().max(60),
       tested: z.string().max(60),
+      channel: releaseChannelSchema.default("mainline"),
+      rollout_percent: z.number().int().min(0).max(100).default(100),
+      rollout_paused: flag.default(0),
     })
     .strict(),
   release_assets: z

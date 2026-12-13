@@ -23,6 +23,13 @@ import {
   MAX_ARTIFACT_BYTES,
   type ArtifactStore,
 } from "./storage.ts";
+import {
+  releaseChannelSchema,
+  rolloutEligible,
+  validateRolloutPercent,
+  validateVersionForChannel,
+  type ReleaseChannel,
+} from "./release-channels.ts";
 export interface Publication {
   product: string;
   version: string;
@@ -32,6 +39,8 @@ export interface Publication {
   minPhp: string;
   minFree: string;
   tested: string;
+  channel?: ReleaseChannel | undefined;
+  rolloutPercent?: number | undefined;
 }
 // Match WordPress get_file_data on the raw first 8 KiB, including header-shaped
 // text in strings/templates: WordPress sees those headers too. Latin1 preserves
@@ -243,13 +252,13 @@ export class Releases {
     authorize?: (tx: Tx, commit?: boolean) => Promise<void>,
   ): Promise<Release> {
     input = { ...input };
-    check(
-      semver.valid(input.version) === input.version &&
-        semver.prerelease(input.version) === null,
-      400,
-      "invalid_version",
-      "Release version must be semantic versioning.",
-    );
+    const channel: ReleaseChannel =
+      input.channel === undefined
+        ? "mainline"
+        : releaseChannelSchema.parse(input.channel);
+    const rolloutPercent = input.rolloutPercent ?? 100;
+    validateRolloutPercent(rolloutPercent);
+    validateVersionForChannel(input.version, channel);
     for (const value of [
       input.minWp,
       input.minPhp,
@@ -365,6 +374,9 @@ export class Releases {
           min_php: input.minPhp,
           min_free: input.minFree,
           tested: input.tested,
+          channel,
+          rollout_percent: rolloutPercent,
+          rollout_paused: 0,
         };
         await this.db.transaction(async (tx) => {
           await authorize?.(tx, true);
@@ -478,12 +490,47 @@ export class Releases {
       }
     }
   }
-  async latest(productId: string): Promise<Release | undefined> {
+  async latest(
+    productId: string,
+    options?: {
+      channel?: ReleaseChannel | undefined;
+      installationId?: string | undefined;
+      fullyRolledOut?: boolean;
+    },
+  ): Promise<Release | undefined> {
+    const channel = options?.channel ?? "mainline";
+    const installationId = options?.installationId;
     const eligible = this.db<Release>("releases")
-      .where({ tenant_id: this.tenant.id, product_id: productId, withdrawn: 0 })
+      .where({
+        tenant_id: this.tenant.id,
+        product_id: productId,
+        withdrawn: 0,
+        channel,
+        rollout_paused: 0,
+      })
+      .andWhere("rollout_percent", ">", 0)
       .andWhere("published_at", "<=", Date.now());
-    const rows = await eligible.clone().select("id", "version");
-    const latest = rows.sort((a, b) => semver.rcompare(a.version, b.version))[0];
+    if (options?.fullyRolledOut) eligible.andWhere("rollout_percent", 100);
+    const rows: Array<
+      Pick<Release, "id" | "version" | "rollout_percent" | "rollout_paused">
+    > =
+      installationId === undefined
+        ? await eligible.clone().select("id", "version")
+        : await eligible
+            .clone()
+            .select("id", "version", "rollout_percent", "rollout_paused");
+    const latest = rows
+      .sort((a, b) => semver.rcompare(a.version, b.version))
+      .find(
+        (candidate) =>
+          installationId === undefined ||
+          rolloutEligible(
+            installationId,
+            candidate.id,
+            Number(candidate.rollout_percent),
+            Number(candidate.rollout_paused),
+          ),
+      );
     if (latest) return eligible.where({ id: latest.id }).first();
     return undefined;
   }

@@ -687,6 +687,7 @@ test("license cards show entitlement states, seat exemptions, requirements, and 
       },
       {
         id: "release-two",
+        channel: "nightly",
         version: "1.1.0",
         changelog: "",
         checksum: "def456",
@@ -727,6 +728,7 @@ test("license cards show entitlement states, seat exemptions, requirements, and 
   assert.match(text(), /Installed plugin features stay available/);
   assert.match(text(), /WordPress 6.0\+ · PHP 8.1\+ · Free plugin 2.0\+/);
   assert.match(text(), /No release notes provided/);
+  assert.match(text(), /Channel: nightly/);
   assert.match(text(), /No releases are available yet/);
   assert.match(text(), /Your installations will appear here/);
   assert.equal(dom.document.querySelector("script"), null);

@@ -9,6 +9,27 @@ import { frameworkTargets, type Framework } from "./frameworks.ts";
 import { renderUpdate } from "./update-adapters.ts";
 import { MAX_NATIVE_ARTIFACT_BYTES } from "./storage.ts";
 import { apiLimit, type TenantContextFor } from "./tenant-api.ts";
+import { releaseChannelSchema, rolloutEligible, type ReleaseChannel } from "./release-channels.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
+
+function parseElectronFeed(
+  filename: string,
+  target: string,
+): { channel?: ReleaseChannel } | undefined {
+  const match =
+    /^(latest|beta|dev|nightly|lts)(-mac|-linux|-linux-arm64)?\.yml$/.exec(
+      filename,
+    );
+  if (!match) return undefined;
+  const [, prefix, suffix] = match;
+  if (
+    (suffix === "-mac" && !target.startsWith("darwin-")) ||
+    (suffix === "-linux" && target !== "linux-x64") ||
+    (suffix === "-linux-arm64" && target !== "linux-arm64")
+  )
+    return undefined;
+  return prefix === "latest" ? {} : { channel: prefix as ReleaseChannel };
+}
 
 const identifier = z
   .string()
@@ -63,14 +84,20 @@ export async function frameworkRoutes(
               mid: z.string().max(100).optional(),
               eap: z.string().max(100).optional(),
               pluginId: z.string().max(200).optional(),
+              channel: releaseChannelSchema.optional(),
             })
             .strict()
         : framework === "generic"
-          ? z.object({ currentVersion: version.optional() }).strict()
-          : z.object({}).strict()
+          ? z
+              .object({
+                currentVersion: version.optional(),
+                channel: releaseChannelSchema.optional(),
+              })
+              .strict()
+          : z.object({ channel: releaseChannelSchema.optional() }).strict()
     ).parse(req.query);
     const { db, tenant, licensing, artifacts } = context(req);
-    const { license } = await licensing.resolve(bearer(req));
+    const { license, installation } = await licensing.resolve(bearer(req));
     check(
       licensing.entitled(license),
       403,
@@ -104,24 +131,38 @@ export async function frameworkRoutes(
       "invalid_target",
       "Unsupported framework target.",
     );
-    if (framework === "electron")
+    let filenameChannel: ReleaseChannel | undefined;
+    if (framework === "electron") {
+      const parsed = parseElectronFeed(params.filename!, target);
       check(
-        params.filename === "latest.yml" ||
-          (params.filename === "latest-mac.yml" &&
-            target.startsWith("darwin-")) ||
-          (params.filename === "latest-linux.yml" && target === "linux-x64") ||
-          (params.filename === "latest-linux-arm64.yml" &&
-            target === "linux-arm64"),
+        parsed !== undefined,
         400,
         "invalid_feed",
         "Unsupported feed filename for this target.",
       );
-    const latest = await artifacts.latest(product.id, target);
+      filenameChannel = parsed.channel;
+    }
+    const channel = releaseChannelSchema.parse(
+      query.channel ?? filenameChannel ?? installation.channel,
+    );
+    await recordIntegrationSignal(db, tenant.id, product.id, "update_check");
+    const latest = await artifacts.latest(product.id, target, {
+      channel,
+      installationId: installation.installation_id,
+    });
     const currentVersion =
       params.currentVersion ??
       ("currentVersion" in query
         ? (query.currentVersion as string | undefined)
         : undefined);
+    if (
+      currentVersion !== undefined &&
+      installation.current_version !== currentVersion
+    ) {
+      await db("installations")
+        .where({ tenant_id: tenant.id, id: installation.id })
+        .update({ current_version: currentVersion });
+    }
     if (
       !latest ||
       (currentVersion !== undefined &&
@@ -195,7 +236,9 @@ export async function frameworkRoutes(
           id: params.releaseId,
           product_id: product.id,
           withdrawn: 0,
+          rollout_paused: 0,
         })
+        .andWhere("rollout_percent", ">", 0)
         .andWhere("published_at", "<=", Date.now())
         .first();
       check(release, 404, "not_found", "Update details not found.");
@@ -245,6 +288,7 @@ export async function frameworkRoutes(
     assetId: string,
     productSlug?: string,
     filename?: string,
+    installationId?: string,
   ) {
     const { db, tenant, licensing, artifacts } = context(req);
     check(
@@ -285,6 +329,7 @@ export async function frameworkRoutes(
     check(
       asset &&
         release &&
+        rolloutEligible(installationId, release.id, Number(release.rollout_percent), Number(release.rollout_paused)) &&
         (filename === undefined || filename === asset.filename),
       404,
       "not_found",
@@ -378,7 +423,7 @@ export async function frameworkRoutes(
           filename: z.string().min(1).max(200),
         })
         .parse(req.params);
-      const { license } = await context(req).licensing.resolve(bearer(req));
+      const { license, installation } = await context(req).licensing.resolve(bearer(req));
       return assetDownload(
         req,
         reply,
@@ -386,6 +431,7 @@ export async function frameworkRoutes(
         p.assetId,
         p.product,
         p.filename,
+        installation.installation_id,
       );
     },
   });

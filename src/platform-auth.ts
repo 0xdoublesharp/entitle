@@ -16,6 +16,7 @@ import {
 } from "./auth-policy.ts";
 import { OidcPublishing } from "./oidc-publishing.ts";
 import { roleHasCapability, type WorkspaceCapability } from "./teams.ts";
+import type { ReleaseChannel } from "./release-channels.ts";
 
 /** Seller email sign-in links stay valid for fifteen minutes. */
 const loginLinkTtlMs = 900000;
@@ -333,7 +334,11 @@ export class PlatformAuth {
       );
     };
   }
-  async publicationAuthorization(req: FastifyRequest, tenantId: string) {
+  async publicationAuthorization(
+    req: FastifyRequest,
+    tenantId: string,
+    channel?: ReleaseChannel,
+  ) {
     if (req.headers.authorization === undefined) {
       const authorize = await this.capabilityAuthorization(
         req,
@@ -369,7 +374,7 @@ export class PlatformAuth {
       const { product } = req.params as { product: string };
       return async (tx: Tx) => {
         await lock(tx, "auth");
-        await this.oidc.authorize(tx, token, tenantId, product);
+        await this.oidc.authorize(tx, token, tenantId, product, channel);
       };
     }
     const keyHash = hash(req.headers.authorization.slice(7));

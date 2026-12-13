@@ -1040,6 +1040,7 @@ export function mountCustomerApp(
                                   { class: "metadata-chip" },
                                   release.version,
                                 ),
+                                release.channel && h("span", { class: "metadata-chip" }, `Channel: ${release.channel}`),
                               ]),
                               h(
                                 "p",

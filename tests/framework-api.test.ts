@@ -573,7 +573,9 @@ test("each native feed selects the matching entitled product and target", async 
         (await f.app.inject(detailsUrl + "?token=forbidden")).statusCode,
         400,
       );
-      await f.db("releases").where({ id: releaseId }).update({ withdrawn: 1 });
+      await f.db("releases").where({ id: releaseId }).update({ rollout_paused: 1 });
+      assert.equal((await f.app.inject(detailsUrl)).statusCode, 404);
+      await f.db("releases").where({ id: releaseId }).update({ rollout_paused: 0, withdrawn: 1 });
       assert.equal((await f.app.inject(detailsUrl)).statusCode, 404);
       await f.db("releases").where({ id: releaseId }).update({ withdrawn: 0 });
       await f.db("release_assets").where({ release_id: releaseId }).delete();

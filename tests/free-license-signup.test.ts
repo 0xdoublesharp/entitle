@@ -78,6 +78,20 @@ test("RCS signup queues one real key without payment, exposes no key, and dedupl
   assert.equal(f.sent.filter(message => message.text.includes(key)).length, 1);
 });
 
+test("free signups select fully released mainline builds and recheck rollout before delivery", async t => {
+  const f = await fixture(t), key = await f.issue();
+  const release = await f.db("releases").where({ id: f.releaseId }).first();
+  await f.db("releases").insert({ ...release, id: randomUUID(), version: "3.0.0", rollout_percent: 10 });
+  const unlocked = await f.post("/unlock", { key });
+  assert.equal(unlocked.json().version, "2.0.0");
+  const token = unlocked.json().token;
+  for (const change of [{ rollout_paused: 1 }, { rollout_paused: 0, rollout_percent: 5 }, { rollout_percent: 100, channel: "dev" }]) {
+    await f.db("releases").where({ id: f.releaseId }).update(change);
+    assert.equal((await f.post("/download", { token })).statusCode, 404);
+    assert.equal((await f.post("/unlock", { key })).statusCode, 503);
+  }
+});
+
 test("Pro downloads unlock only with an entitled product key and recheck access without consuming a site seat", async t => {
   const f = await fixture(t), key = await f.issue();
   assert.equal((await f.post("/unlock", { key: "DE-wrong" })).statusCode, 403);

@@ -32,7 +32,13 @@ import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
 import { isSupportedPlanPrice, promotionCoupon } from "./stripe.ts";
 import { bundleSellerRoutes } from "./bundle-offer-api.ts";
+import {
+  releaseChannelSchema,
+  releaseChannelSellerRoutes,
+  type ReleaseChannel,
+} from "./release-channels.ts";
 import { teamSellerRoutes } from "./teams-api.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
 import { activationPairingSellerRoutes } from "./activation-pairings-api.ts";
 const slug = z
     .string()
@@ -250,6 +256,7 @@ export async function sellerRoutes(
     });
   }
   await bundleSellerRoutes(app, context, audit);
+  await releaseChannelSellerRoutes(app, context, audit);
   await teamSellerRoutes(app, context, auth);
   await activationPairingSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
@@ -267,7 +274,15 @@ export async function sellerRoutes(
     }
     const availableReleases = await db("releases")
       .where({ tenant_id: tenant.id })
-      .select("id", "product_id", "version", "withdrawn");
+      .select(
+        "id",
+        "product_id",
+        "version",
+        "withdrawn",
+        "channel",
+        "rollout_percent",
+        "rollout_paused",
+      );
     const assets = Map.groupBy(
       await db("release_assets").where({ tenant_id: tenant.id }),
       (asset) => asset.release_id,
@@ -791,6 +806,8 @@ export async function sellerRoutes(
             minPhp: z.string().max(60).default("8.0"),
             minFree: z.string().max(60).default("0.0.0"),
             tested: z.string().max(60).default("0.0.0"),
+            channel: releaseChannelSchema.default("mainline"),
+            rolloutPercent: z.number().int().min(0).max(100).default(100),
           })
           .strict()
           .parse(decoded);
@@ -804,11 +821,22 @@ export async function sellerRoutes(
               ...metadata,
               file,
             },
-            await auth.publicationAuthorization(req, context(req).tenant.id),
+            await auth.publicationAuthorization(
+              req,
+              context(req).tenant.id,
+              metadata.channel,
+            ),
+          );
+          await recordIntegrationSignal(
+            context(req).db,
+            context(req).tenant.id,
+            release.product_id,
+            "release",
           );
           await audit(req, "release.published", {
             release_id: release.id,
             product_id: release.product_id,
+            channel: metadata.channel,
           });
           return release;
         } finally {
@@ -862,7 +890,22 @@ export async function sellerRoutes(
             .where({ tenant_id: tenant.id, slug: params.product })
             .first();
           check(product, 404, "not_found", "Product not found.");
-          const metadata = validateAssetMetadata(product.framework, decoded);
+          let channel: ReleaseChannel = "mainline";
+          let rolloutPercent = 100;
+          let assetDecoded: unknown = decoded;
+          if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+            const raw = { ...(decoded as Record<string, unknown>) };
+            if (raw.channel !== undefined) {
+              channel = releaseChannelSchema.parse(raw.channel);
+              delete raw.channel;
+            }
+            if (raw.rolloutPercent !== undefined) {
+              rolloutPercent = z.number().int().min(0).max(100).parse(raw.rolloutPercent);
+              delete raw.rolloutPercent;
+            }
+            assetDecoded = raw;
+          }
+          const metadata = validateAssetMetadata(product.framework, assetDecoded);
           const directory = await mkdtemp(join(config.storage, ".upload-"));
           try {
             const file = join(directory, "artifact");
@@ -953,15 +996,24 @@ export async function sellerRoutes(
               {
                 ...params,
                 ...metadata,
+                channel,
+                rolloutPercent,
                 file,
               },
-              await auth.publicationAuthorization(req, tenant.id),
+              await auth.publicationAuthorization(req, tenant.id, channel),
+            );
+            await recordIntegrationSignal(
+              db,
+              tenant.id,
+              result.release.product_id,
+              "release",
             );
             await audit(req, "asset.published", {
               release_id: result.release.id,
               asset_id: result.asset.id,
               product_id: result.release.product_id,
               target: result.asset.target,
+              channel,
             });
             return result;
           } finally {

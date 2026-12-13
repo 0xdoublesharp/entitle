@@ -194,6 +194,26 @@ test("complimentary uses normal activation, seats, authorized WordPress download
   assert.equal((await f.app.inject({ url: `${base}/licenses/${license.id}/releases/${releaseId}/download`, headers: buyer })).statusCode, 403);
 });
 
+test("paused and staged releases stop being available via saved package links and buyer downloads", async t => {
+  const f = await fixture(t), { license, key } = await f.issue();
+  const id = randomUUID(), bytes = Buffer.from("private release");
+  await f.db("releases").insert({ tenant_id: "primary", id, product_id: f.input.productId, version: "1.0.0", published_at: Date.now()-1000,
+    checksum: hash("private release"), size: bytes.length, changelog: "Pilot", min_wp: "6.0", min_php: "8.0", min_free: "0.0.0", tested: "7.0" });
+  await f.store.put("primary", id, bytes, hash("private release"));
+  const activation = await f.post("/activate", { key, installationId: "site-first", siteUrl: "https://first.example.test", product: "validated-field-pro" }, {} as typeof f.headers);
+  const auth = { authorization: `Bearer ${activation.json().token}` };
+  const buyer = await f.buyer(license.customer_id);
+  const portal = () => f.app.inject({ url: `${base}/licenses/${license.id}/releases/${id}/download`, headers: buyer });
+  const saved = () => f.app.inject({ url: `${base}/packages/${id}`, headers: auth });
+  const listed = async () => (await f.app.inject({ url: `${base}/me`, headers: buyer })).json().licenses[0].releases.length;
+  assert.deepEqual([(await saved()).statusCode, (await portal()).statusCode, await listed()], [200, 200, 1]);
+  assert.equal((await f.app.inject({ url: `${base}/me`, headers: buyer })).json().licenses[0].releases[0].channel, "mainline");
+  await f.db("releases").where({ id }).update({ rollout_paused: 1 });
+  assert.deepEqual([(await saved()).statusCode, (await portal()).statusCode, await listed()], [404, 404, 0]);
+  await f.db("releases").where({ id }).update({ rollout_paused: 0, rollout_percent: 50 });
+  assert.deepEqual([(await portal()).statusCode, await listed()], [404, 0]);
+});
+
 test("complimentary issuance enforces confirmation, validation, CSRF, scope and tenant ownership with no partial writes", async t => {
   const f = await fixture(t);
   const url = "/seller/licenses/complimentary";

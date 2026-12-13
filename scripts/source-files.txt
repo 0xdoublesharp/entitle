@@ -211,6 +211,7 @@ src/privacy-attribution.ts
 src/publication-policy.ts
 src/queue.ts
 src/read-cache.ts
+src/release-channels.ts
 src/releases.ts
 src/sandbox-api.ts
 src/sandboxes.ts
@@ -334,6 +335,7 @@ tests/privacy-worker-limits.test.ts
 tests/promotions-checkout.test.ts
 tests/publication.test.ts
 tests/read-cache.test.ts
+tests/release-channels.test.ts
 tests/releases.test.ts
 tests/review-billing.test.ts
 tests/s3-integration.test.ts

@@ -1,6 +1,7 @@
 import { freeLicenseRoutes } from "./free-license-api.ts";
 import type { ReadCache } from "./read-cache.ts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import semver from "semver";
 import { z } from "zod";
 import type { DB, Tenant, License, Installation, Release, Plan } from "./db.ts";
 import type { Config } from "./config.ts";
@@ -15,6 +16,12 @@ import { Auth, bearer } from "./auth.ts";
 import { AppError, check } from "./errors.ts";
 import { publicBundleOffers } from "./bundle-offers.ts";
 import { bundleCheckoutInput } from "./bundle-orders.ts";
+import {
+  releaseChannelClientRoutes,
+  releaseChannelSchema,
+  rolloutEligible,
+  type ReleaseChannel,
+} from "./release-channels.ts";
 import { buildSignedEntitlement } from "./entitlements.ts";
 import { recordIntegrationSignal } from "./activation-pairings.ts";
 import {
@@ -81,6 +88,7 @@ export async function buyerRoutes(
   ) => void,
 ) {
   await freeLicenseRoutes(api, context, successfulDownload, reserveDownload);
+  await releaseChannelClientRoutes(api, context);
   await activationPairingPublicRoutes(api, context);
   await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
@@ -263,7 +271,18 @@ export async function buyerRoutes(
   api.get("/updates/:product", { config: apiLimit(60) }, async (req, reply) => {
     const { db, tenant, licensing, releases, config } = context(req);
     const { product } = z.object({ product: bounded }).parse(req.params);
-    const { license } = await licensing.resolve(bearer(req));
+    const query = z
+      .object({
+        channel: releaseChannelSchema.optional(),
+        currentVersion: z
+          .string()
+          .max(60)
+          .refine((v) => semver.valid(v) === v)
+          .optional(),
+      })
+      .strict()
+      .parse(req.query);
+    const { license, installation } = await licensing.resolve(bearer(req));
     check(
       licensing.entitled(license),
       403,
@@ -280,9 +299,24 @@ export async function buyerRoutes(
       "framework_mismatch",
       "Use this product's framework update feed.",
     );
-    const release = await releases.latest(p.id);
+    await recordIntegrationSignal(db, tenant.id, p.id, "update_check");
+    if (
+      query.currentVersion !== undefined &&
+      installation.current_version !== query.currentVersion
+    ) {
+      await db("installations")
+        .where({ tenant_id: tenant.id, id: installation.id })
+        .update({ current_version: query.currentVersion });
+    }
+    const channel = (query.channel ?? installation.channel!) as ReleaseChannel;
+    const release = await releases.latest(p.id, {
+      channel,
+      installationId: installation.installation_id,
+    });
     if (!release) return reply.code(204).send();
     return {
+      release_id: release.id,
+      channel: release.channel!,
       name: p.name,
       slug: p.slug,
       version: release.version,
@@ -300,6 +334,7 @@ export async function buyerRoutes(
     reply: FastifyReply,
     license: License,
     releaseId: string,
+    installationId?: string,
   ) {
     const { db, tenant, licensing, releases } = context(req);
     check(
@@ -326,7 +361,10 @@ export async function buyerRoutes(
       })
       .andWhere("published_at", "<=", Date.now())
       .first();
-    check(release, 404, "not_found", "Release not found or withdrawn.");
+    check(
+      release && rolloutEligible(installationId, release.id, Number(release.rollout_percent), Number(release.rollout_paused)),
+      404, "not_found", "Release not found or withdrawn.",
+    );
     reserveDownload(req, reply, Number(release.size));
     const bytes = await releases.read(release);
     reply
@@ -351,8 +389,8 @@ export async function buyerRoutes(
     { exposeHeadRoute: false, config: apiLimit(30) },
     async (req, reply) => {
       const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-      const { license } = await context(req).licensing.resolve(bearer(req));
-      return artifact(req, reply, license, id);
+      const { license, installation } = await context(req).licensing.resolve(bearer(req));
+      return artifact(req, reply, license, id, installation.installation_id);
     },
   );
   api.post("/auth/request", { config: apiLimit(5) }, async (req) => {
@@ -450,13 +488,14 @@ export async function buyerRoutes(
     const now = Date.now();
     const visibleReleases = () =>
       db("releases")
-        .where({ tenant_id: tenant.id, withdrawn: 0 })
+        .where({ tenant_id: tenant.id, withdrawn: 0, rollout_paused: 0, rollout_percent: 100 })
         .whereIn("product_id", ownedLicenses().select("product_id"))
         .andWhere("published_at", "<=", now);
     const availableReleases = await visibleReleases().select(
       "id",
       "product_id",
       "version",
+      "channel",
       "changelog",
       "checksum",
       "min_wp",
