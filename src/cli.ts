@@ -6,7 +6,7 @@ import { createDb, migrate } from "./db.ts";
 import { genericApi } from "./cli-api.ts";
 import { readRegularFile } from "./cli-files.ts";
 import { oidcPublishingToken } from "./oidc-client.ts";
-import { agentOperations, runAgentCli } from "./agent-operations.ts";
+import { agentOperations, describeOperations, runAgentCli } from "./agent-operations.ts";
 import { createExport, downloadExport } from "./agent-export.ts";
 import { loginStart, loginFinish, refreshSession, consumeVerification, consumeStrongVerification, passkeyLoginStart, passkeyLoginFinish, activateInstallation, buyerLoginStart, buyerLoginFinish, refreshBuyerSession } from "./agent-session.ts";
 
@@ -37,7 +37,7 @@ const operatorCommands = new Set([
   "local-tenant",
 ]);
 const usage =
-  `Commands: migrate | product | publish | publish-asset | licenses | revoke | restore | withdraw | reconcile | jobs | work | demo-purchase | features | prices | operations | webhooks | tenants | tenant-status | tenant-owner | platform-reconcile | platform-jobs | platform-work | local-tenant | ${Object.keys(agentOperations).join(" | ")} | export-create | export-download | owner-login-start | owner-login-finish | owner-passkey-login-start | owner-passkey-login-finish | owner-session-refresh | owner-verification-consume | owner-reauth-verify | buyer-login-start | buyer-login-finish | buyer-session-refresh | activation-create | api | operator-api | request. See docs/cli.md for arguments.`;
+  `Commands: describe [OPERATION] | migrate | product | publish | publish-asset | licenses | revoke | restore | withdraw | reconcile | jobs | work | demo-purchase | features | prices | operations | webhooks | tenants | tenant-status | tenant-owner | platform-reconcile | platform-jobs | platform-work | local-tenant | ${Object.keys(agentOperations).join(" | ")} | export-create | export-download | owner-login-start | owner-login-finish | owner-passkey-login-start | owner-passkey-login-finish | owner-session-refresh | owner-verification-consume | owner-reauth-verify | buyer-login-start | buyer-login-finish | buyer-session-refresh | activation-create | api | operator-api | request. See docs/cli.md for arguments.`;
 
 export async function runCli(
   argv: string[] = process.argv.slice(2),
@@ -63,6 +63,11 @@ export async function runCli(
   }
   try {
     const [command = "", ...args] = argv;
+    if (command === "describe") {
+      if (args.length > 1) throw Error("Usage: describe [OPERATION]");
+      io.log(JSON.stringify(describeOperations(args[0]), null, 2));
+      return 0;
+    }
     if (command === "owner-passkey-login-start") {
       if (args.length !== 1) throw Error("Usage: owner-passkey-login-start NEW_PREAUTH_FILE");
       await passkeyLoginStart(args[0]!, env, io); return 0;

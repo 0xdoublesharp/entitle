@@ -1166,6 +1166,27 @@ export const agentOperations: Record<string, Operation> = {
   },
 };
 
+export const operationToolName = (name: string) =>
+  `entitle_op_${name.replaceAll("-", "_")}`;
+
+export function describeOperations(name?: string) {
+  if (name === undefined)
+    return Object.entries(agentOperations).map(([command, { description }]) => ({
+      command,
+      description,
+    }));
+  if (!Object.hasOwn(agentOperations, name)) throw Error("Unknown structured operation.");
+  const { description, schema, mode, method } = agentOperations[name]!;
+  return {
+    command: name,
+    tool: operationToolName(name),
+    description,
+    mode,
+    method,
+    inputSchema: z.toJSONSchema(schema, { io: "input" }),
+  };
+}
+
 export async function runAgentOperation(
   name: string,
   value: unknown,

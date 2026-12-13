@@ -4,6 +4,24 @@ import babel from "@babel/eslint-parser";
 export default [
   { ignores: ["node_modules/**", "dist/**"] },
   {
+    files: ["src/**/*.ts"],
+    ignores: ["src/site.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["**/shared/site", "**/shared/site.*"],
+              message:
+                "Import the name from src/site.ts. Build account links with appUrl(config, path).",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["**/*.ts", "**/*.js"],
     languageOptions: {
       parser: babel,
