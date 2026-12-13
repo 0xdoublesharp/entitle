@@ -342,6 +342,7 @@ tests/outbound-security.test.ts
 tests/outbound-transport.test.ts
 tests/passkey-login.test.ts
 tests/platform-billing.test.ts
+tests/platform-evolution-e2e.test.ts
 tests/platform-queue.test.ts
 tests/platform-worker-continuation.test.ts
 tests/portability-transfer.test.ts
