@@ -28,37 +28,10 @@ policy, ordinary recovery suspends privileged access until infrastructure
 recovery, and removing an operator-approved key still needs a different approved
 key.
 
-| Capability | Required authority |
-| --- | --- |
-| Ordinary account access | Verified email link where enabled, or a user-verified passkey/FIDO2 assertion; synced passkeys are allowed |
-| First ordinary credential | Fresh browser/session-bound email confirmation |
-| Additional ordinary credentials and email fallback preference | Fresh intent-bound assertion from an existing credential |
-| Publisher trust, automation-key changes, interactive release publication, workspace removal | `hardware`: fresh assertion from an independently provisioned hardware credential, with two independent approved keys enrolled. `passkey`: fresh assertion from any eligible user-verified passkey |
-| Remove an approved hardware credential | Fresh proof from a different remaining approved hardware key; privileges suspend below two keys |
-| Ordinary recovery | Saved code, separate confirmation through the previously verified email, new credential enrollment and assertion |
-| Restore privileged authority after all-key loss | Protected host/database provisioner, 24-hour objection period and two independently inventoried replacement hardware keys |
-
-Email access, ordinary contact-address changes (both mailboxes must confirm),
-routine billing verification, encrypted workspace export and saved-code management are deliberate ordinary
-account exceptions. They cannot establish hardware assurance or restore recovered
-privileges. Disabling email fallback leaves recovery-channel confirmation
-available, but it cannot turn that confirmation into ordinary sign-in or privileged
-access. Keep a backup key and offline recovery codes. Passwords and TOTP are not
-sign-in or publisher-approval methods.
-
-Browser sessions last seven days without sliding renewal and record method,
-credential, verification time, recovery flow and account security generation.
-They provide remembered ordinary access. Each privileged mutation additionally
-requires a one-use proof valid for at most five minutes, bound to its intent,
-session, generation and credential. Publisher proofs cover the exact workspace
-and publisher input/ID; other privileged proofs bind purpose and exact API path.
-Eligibility is checked again in the mutation transaction. Membership and resource
-permissions still apply. Failed WebAuthn finish attempts consume their challenges.
-Factor changes invalidate outstanding proofs and other sessions. Removing a key
-also ends sessions established by that credential, including the requesting
-session. Removing an approved hardware key conservatively revokes publishing
-delegations in owned workspaces; review and recreate them with the remaining
-approved keys. The last usable key cannot be removed while email sign-in is disabled.
+Keep a backup key and offline recovery codes. Removing an inventoried key revokes publishing
+delegations in owned workspaces. Review and recreate them with the remaining
+approved keys. See [sensitive actions](api.md#account-security-and-sensitive-actions)
+for the proof exchange.
 
 ## Provision hardware before enabling publishing privileges
 
@@ -169,7 +142,5 @@ saved-code flow or a one-use operator authorization. Ordinary completion require
 `security.recovery_complete` bound to the flow ID. The server applies the same
 capability checks to HTTP, CLI and MCP; delegated CI credentials cannot use them.
 
-Server tests use signed WebAuthn fixtures and explicit synthetic host inventory.
-They do not establish physical-device acceptance. Before enabling production
-privileges, verify enrollment, sign-in, independent backup and recovery on the
-supported physical keys and browsers using the operational procedure above.
+Before enabling production privileges, verify enrollment, sign-in, backup
+and recovery on the supported physical keys and browsers.

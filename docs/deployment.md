@@ -148,24 +148,9 @@ by those terms. Enabling hosted mode does not grant additional license rights.
 
 ## Independent marketing and application sites
 
-The standalone Compose stack builds the app into its image. The split layout
-uses `pnpm build:server` and `pnpm build:web`. The server runs the API and
-database-backed jobs. The web runtime serves the Vue assets and forwards API
-requests on the same origin. The app-only web artifact opens the seller
-dashboard at `/`, provides customer routes under `/t/`,
-and includes local documentation. It contains no marketing entry point. The
-marketing site is optional and has its own `pnpm build:marketing` target and
-`@entitle/marketing` dependency closure.
-
-Hosted publication uses `pnpm build:hosted-web`. Marketing and public documentation
-occupy `/` and `/docs`; the app occupies `/app/`. It independently builds the app
-and marketing bundles, then assembles an atomic hosted archive. Existing `/seller`
-and `/t/...` links redirect to the app while preserving query and browser fragment
-context. API, update-feed, webhook and package endpoints remain under `/api/`.
-The marketing documentation is static. See the app's documentation for
-deployment-specific limits. `APP_BASE_PATH` defaults to `/app` in hosted mode and
-an empty path in standalone mode. Set it explicitly to an empty value to mount a
-hosted app at the root. API routes stay under `/api/` in either mode.
+Use `pnpm build:web` for the standalone dashboard at `/`. For hosted
+publication, `pnpm build:hosted-web` places marketing at `/`, public guides
+at `/docs` and accounts under `/app/`. Keep API routes at `/api/` in both modes.
 
 Both frontend builds include Open Graph and Twitter preview metadata with public
 PNG images. For a self-hosted domain, set
@@ -295,30 +280,9 @@ Existing subscriptions continue reconciling renewals, refunds and disputes.
 
 ## CLI and reconciliation
 
-Background billing shares a five-second provider-scan budget and at most four
-queue-owner turns per five-second window in each process. Platform and seller
-queues rotate fairly; each turn claims one job and makes at most eight provider
-requests. Long scans resume from durable cursors and encrypted normalized facts,
-including payment, refund, dispute and credit history. No license, key email or
-platform quota is applied from incomplete evidence. Budget pauses preserve job
-identity and do not consume failure retries. Complete evidence enters a separate
-five-second local reconstruction and atomic apply phase. Queued jobs also have
-aggregate limits: 10,000 checkpoint/fact records, 16 MiB of combined encrypted
-checkpoint/fact payloads and privacy-receipt text read per turn, 3,000 materialized financial/configuration records per turn,
-and 1,000,000 conservative local work units. These include existing plans,
-prices, grants and privacy receipts as well as incoming evidence. Limits are checked before full
-fact reads and decryption and throughout nested calculations and apply loops.
-An exceeded limit rolls back the apply; it never grants rights from a prefix.
-SQL cancellation and rollback settle before another owner enters. Deadline
-checks occur between SQL calls; cancellation latency depends on the database
-engine. See the configurable ceilings in [configuration](configuration.md#billing-worker-resource-limits).
-
-Manual tenant job runs share that admission budget and cannot take another
-owner's turn. A run can leave billing pending while it processes core work and
-email; inspect the queue for completion. API-only roles refuse job execution.
-Ship migrations `016_worker_continuations`, `017_worker_grant_index` and `018_worker_privacy_receipt_index` with the application and apply them
-through the existing migration procedure before starting API or worker roles.
-Checkpoints are part of the database backup and use the original `APP_SECRET`.
+Use the [billing worker limits](configuration.md#billing-worker-resource-limits)
+to size the worker. Keep its checkpoints and the original `APP_SECRET` in the
+same backup. API-only instances cannot run jobs.
 
 A job that exceeds an aggregate limit becomes `failed` with
 `last_error=resource_limit` and stops automatic retries. Its sealed job/event
@@ -342,11 +306,6 @@ Tenant commands require TENANT_SLUG and a scoped expiring TENANT_API_KEY. Remote
 Schedule `reconcile` with a billing:reconcile key for `primary` in standalone, or for each seller workspace in hosted mode. For example run tenant reconciliation every six hours through a protected host script invoking the CLI. The process polls durable jobs every five seconds. Hosted platform webhook jobs also use the durable worker queue. The operator command `platform-reconcile TENANT_ID` runs synchronously in its HTTP request, outside the shared worker budgets. Standalone has no platform subscription to reconcile.
 
 `jobs`/`platform-jobs` show safe state. Processing errors retry within a 72-hour window with backoff capped at one hour; `resource_limit` holds require explicit recovery as described above. Failed jobs remain recoverable through individual or bounded bulk retry APIs; explicit retry starts a fresh retry window. Daily mail budgets defer rather than consuming failure retries or discarding encrypted keys. Monitor failed counts and oldest pending jobs. Platform mail defaults to 1,000 attempts per UTC day each for sign-in links and protected account/security mail (expired sign-in links are canceled without charging the budget), and seller signup defaults to 500 creations per hour; configure `PLATFORM_DAILY_EMAIL_LIMIT` and `MAX_SELLER_SIGNUPS_PER_HOUR` separately from each tenant's `DAILY_EMAIL_LIMIT`.
-
-When Stripe events and scheduled checks are both ready for a seller, the worker
-claims up to three events before taking a scheduled check. Delayed jobs rejoin
-their queue when the delay expires. A busy seller can keep taking payments
-while the worker checks existing licenses for missed refunds and disputes.
 
 ## Upgrade and migration
 
@@ -534,13 +493,6 @@ repository owns the durable transaction journal, recovery, provisioning and
 operator runbook. A failed or interrupted worker stop retains the journal and
 refuses to start another worker.
 
-Entitle 0.2.0 includes migration 025. It adds release channels and rollout
-state, installation reports, plan and license features, publisher signing keys,
-pairings, team invitations, affiliate records and integration telemetry.
-Existing releases and installations default to mainline. Existing releases
-start at 100% rollout. Schedule the stopped-writer procedure below before
-serving this version on a database at migration 024.
-
 Automatic blue/green releases require the same migration fingerprint as the
 current healthy receipt. API rollback has the same schema guard. For a schema
 change, take a matching backup, stop API/worker writers, apply the explicit
@@ -548,19 +500,3 @@ change, take a matching backup, stop API/worker writers, apply the explicit
 traffic. Never run down migrations as part of automated rollback. Startup
 migration-name checks supplement the deployment fingerprint; they do not prove
 that old code can use a changed schema.
-
-Migration015 adds nullable `tenants.archived_at` for workspace management. It
-preserves all existing workspace data, paid rights and subscriptions, and can
-resume after its single DDL statement commits. This still changes the release
-fingerprint: use the stopped-writer maintenance procedure above, then qualify
-and record the new immutable API/worker/frontend release. Do not relax the
-automatic migration guard or restart a previous API image against the upgraded
-migration history. Workspace removal is an owner action for empty workspaces;
-the upgrade itself archives or removes no workspaces.
-
-CI runs three independent test shards and constructs a per-run candidate image
-concurrently. Only successful checks may publish reusable input tags and the
-immutable release artifact. Frontend files still publish atomically without
-restarting API or frontend containers. Changed runtime code also runs real
-container routing checks. Measure accepted GitHub runs to compare wall time;
-local unit tests do not establish production availability or deployment speed.

@@ -296,39 +296,13 @@ service as merchant of record or move the publisher's tax responsibilities.
 
 ## Read operations and reports
 
-The overview displays license, installation, download, release and storage
-metrics, with seat and storage utilization bars. Operations shows completed,
-failed, pending and canceled jobs, oldest pending age, storage used/reserved,
-served bytes, storage reads and billing-capacity warnings. Counts belong to the
-selected workspace; select a sandbox to inspect its activity. Successfully sent
-emails count as completed jobs rather than pending jobs.
+Select the workspace or sandbox before opening Operations. Compare daily
+reports in UTC. Sent means the mail service accepted a message. A download
+does not establish installation. Revenue includes taxes and is measured before
+Stripe fees, so compare currencies separately and reconcile against Stripe.
 
-Use `GET /seller/analytics` to read monthly and annual recurring revenue by
-currency, retention counts, and per-product license, installation, and
-seat counts. The same report is available through `pnpm cli analytics` and
-`entitle_op_analytics` with a `read` key.
-
-Load an activity report for daily job charts and the latest 50 email jobs in
-the period. Charts group jobs by the UTC day they were queued and show their
-current results. Sent means the configured mail transport accepted the message.
-Only retained jobs are counted; email contents and credentials are omitted.
-
-Default alert thresholds are one failed job, one hour pending age, 90% storage
-and a one-hour cooldown. The bandwidth alert is disabled until its byte
-threshold is nonzero.
-
-Lifecycle notices default to seven days before expiry and are configurable.
-They do not extend paid time. Queue/mail delays can defer delivery, so confirm
-access from current license state.
-
-Hosted Pro and standalone can read daily reports for 1-365 days and send
-[signed outgoing events](webhooks.md), including `license.canceled` and
-`license.expired`. Report rows are recorded UTC days; days
-with no records need not appear. The dashboard fills missing chart days with
-zero and offers 7-, 30- and 90-day views of downloads, delivered bytes, origin
-reads and average response size. Served responses and bytes do not prove a
-completed installation. Payment amounts are grouped by currency and include
-taxes; they do not subtract Stripe fees or establish seller profit.
+Use [analytics](api.md#license-management-and-analytics) for retention
+and [signed outgoing events](webhooks.md) for external notifications.
 
 ## Export and privacy
 

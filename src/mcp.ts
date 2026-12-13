@@ -7,7 +7,7 @@ import {
 import { runCli } from "./cli.ts";
 import { genericApi } from "./cli-api.ts";
 import { z } from "zod";
-import { agentOperations, runAgentOperation } from "./agent-operations.ts";
+import { agentOperations, operationToolName, runAgentOperation } from "./agent-operations.ts";
 import { createExport, downloadExport } from "./agent-export.ts";
 import {
   loginStart,
@@ -300,7 +300,7 @@ export function createMcpServer() {
         },
       },
       ...Object.entries(agentOperations).map(([name, operation]) => ({
-        name: `entitle_op_${name.replaceAll("-", "_")}`,
+        name: operationToolName(name),
         description: operation.description,
         inputSchema: inputSchema(operation.schema),
         annotations: {
@@ -495,7 +495,7 @@ export function createMcpServer() {
       }
     }
     const operation = Object.keys(agentOperations).find(
-      (key) => `entitle_op_${key.replaceAll("-", "_")}` === request.params.name,
+      (key) => operationToolName(key) === request.params.name,
     );
     if (operation) {
       const lines: string[] = [];

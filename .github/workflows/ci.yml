@@ -32,6 +32,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: node --test .github/scripts/repository.test.mjs
       - id: changes
         shell: bash
         env:

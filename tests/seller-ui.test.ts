@@ -4,6 +4,7 @@ import { after, afterEach, beforeEach, test } from "node:test";
 import { Window } from "happy-dom";
 import type { App } from "vue";
 import type { Tenant } from "../src/db.ts";
+import { site } from "../packages/shared/site.ts";
 registerHooks({
   load(url, context, next) {
     return url.endsWith(".css")
@@ -1006,6 +1007,12 @@ test("public documentation offers task paths and safe buyer support steps", asyn
 });
 test("marketing navigation targets actual home and documentation sections", async () => {
   await mount("/");
+  const brand = el("header a.brand");
+  assert.equal(brand.textContent?.trim(), site.name);
+  const mark = el("header a.brand img");
+  assert.equal(mark.getAttribute("src"), "/favicon.svg");
+  assert.equal(mark.getAttribute("alt"), "");
+  assert.equal(mark.getAttribute("aria-hidden"), "true");
   for (const hash of ["#how-it-works", "#features"])
     assert.ok(dom.document.querySelector(hash));
   const docsLinks = [...dom.document.querySelectorAll('a[href^="/docs#"]')].map(
@@ -4075,9 +4082,11 @@ test("marketing documentation is static and points account actions to the config
     assert.ok(dom.document.querySelector('a[href="/app/seller"]'));
     assert.ok(dom.document.querySelector('a[href="/app/docs#server-limits"]'));
     app.unmount();
-    meta.content = "https://app.example.test/";
+    meta.content = "https://app.example.test/console/";
     app = marketing.mountPublicSite("#app");
     await flush();
+    assert.ok(el('header a[href="https://app.example.test/console/seller"]'));
+    assert.ok(el('header a[href="/docs"]'));
     assert.ok(dom.document.querySelector('a[href="/legal/THIRD-PARTY.txt"]'));
     assert.match(
       el('pre[aria-label="Shell / WordPress publication"]').textContent ?? "",

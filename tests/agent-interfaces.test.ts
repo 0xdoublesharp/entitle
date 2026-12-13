@@ -2,7 +2,29 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { runCli } from "../src/cli.ts";
-import { runAgentOperation } from "../src/agent-operations.ts";
+import { agentOperations, runAgentOperation } from "../src/agent-operations.ts";
+
+test("describe discovers every structured command and its input offline", async () => {
+  const lines: string[] = [];
+  const record = (line: string) => lines.push(line);
+  const io = { log: record, error: record };
+  assert.equal(await runCli(["describe"], {}, io), 0);
+  const index = JSON.parse(lines.pop()!);
+  assert.deepEqual(index.map((item: { command: string }) => item.command), Object.keys(agentOperations));
+  for (const { command, description } of index) {
+    assert.equal(await runCli(["describe", command], {}, io), 0, command);
+    const detail = JSON.parse(lines.pop()!);
+    assert.equal(detail.description, description);
+    assert.equal(detail.tool, "entitle_op_" + command.replaceAll("-", "_"));
+    assert.ok(detail.inputSchema.$schema);
+    if (command === "license-installation-deactivate")
+      assert.deepEqual(detail.inputSchema.required, ["id", "installationId"]);
+  }
+  for (const args of [["constructor"], ["unknown"], ["catalog", "extra"]]) {
+    assert.equal(await runCli(["describe", ...args], {}, io), 1);
+    assert.match(lines.pop()!, /Unknown structured operation|Usage: describe/);
+  }
+});
 
 test("structured product and seller-session operations use existing API routes", async () => {
   const original = globalThis.fetch;
