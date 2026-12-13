@@ -238,6 +238,7 @@ export const PublisherSecurity = defineComponent({
       product = ref(""),
       subject = ref("");
     const repository = ref(""),
+      githubSubjectFormat = ref("names"),
       ownerId = ref(""),
       repositoryId = ref(""),
       gitRef = ref("refs/heads/main"),
@@ -404,6 +405,12 @@ export const PublisherSecurity = defineComponent({
     const metadata = (value: string) =>
       h("code", { class: "metadata-chip" }, value);
     const tenant = () => props.api.basePath.split("/").at(-2)!;
+    const githubSubject = () => {
+      const repo = githubSubjectFormat.value === "immutable"
+        ? repository.value.replace("/", `@${ownerId.value}/`) + `@${repositoryId.value}`
+        : repository.value;
+      return `repo:${repo}:ref:${gitRef.value}`;
+    };
     const create = async () => {
       const github =
         publishers.value?.providers.find((p) => p.id === provider.value)
@@ -412,9 +419,7 @@ export const PublisherSecurity = defineComponent({
         name: publisherName.value,
         provider: provider.value,
         product: product.value,
-        subject: github
-          ? `repo:${repository.value}:ref:${gitRef.value}`
-          : subject.value,
+        subject: github ? githubSubject() : subject.value,
         claims: github
           ? {
               repository_id: repositoryId.value,
@@ -737,6 +742,21 @@ export const PublisherSecurity = defineComponent({
                                       field("Repository owner ID", ownerId),
                                       field("Git ref", gitRef),
                                       field("Workflow path", workflow),
+                                      h("label", [
+                                        "GitHub subject format",
+                                        h("select", {
+                                          value: githubSubjectFormat.value,
+                                          disabled: pending.value,
+                                          onChange: (event: Event) => {
+                                            githubSubjectFormat.value = (event.target as HTMLSelectElement).value;
+                                          },
+                                        }, [
+                                          h("option", { value: "names" }, "Owner and repository names"),
+                                          h("option", { value: "immutable" }, "Names with immutable IDs"),
+                                        ]),
+                                      ]),
+                                      h("p", "Match the sub claim from your GitHub Actions workflow."),
+                                      repository.value && metadata(githubSubject()),
                                     ])
                                   : h("div", [
                                       field("Exact OIDC subject", subject),

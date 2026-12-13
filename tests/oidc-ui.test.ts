@@ -151,6 +151,12 @@ test("seller UI enrolls a real passkey and verifies exact creation and revocatio
     field("GitHub repository", "acme/plugin");
     field("Repository ID", "123");
     field("Repository owner ID", "456");
+    await nextTick();
+    assert.ok(dom.document.body.textContent!.includes("repo:acme/plugin:ref:refs/heads/main"));
+    field("GitHub subject format", "immutable", true);
+    await nextTick();
+    const immutable = "repo:acme@456/plugin@123:ref:refs/heads/main";
+    assert.ok(dom.document.body.textContent!.includes(immutable));
     dom.document
       .querySelector("form")!
       .dispatchEvent(
@@ -160,6 +166,11 @@ test("seller UI enrolls a real passkey and verifies exact creation and revocatio
       dom.document.body.textContent!.includes("Publisher trusted."),
     );
     assert.equal((await f.db("oidc_publishers")).length, 1);
+    const trusted = await f.db("oidc_publishers").first();
+    assert.equal(trusted.subject, immutable);
+    assert.equal(JSON.parse(trusted.claims).workflow_ref, "acme/plugin/.github/workflows/release.yml@refs/heads/main");
+    assert.equal((await f.exchange(trusted.id, await f.token({ sub: immutable }))).statusCode, 200);
+    assert.equal((await f.exchange(trusted.id, await f.token())).statusCode, 401);
     assert.equal(
       (await f.db("account_challenges").where({ purpose: "strong" })).length,
       0,
