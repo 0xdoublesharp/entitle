@@ -37,6 +37,8 @@ import {
   releaseChannelSellerRoutes,
   type ReleaseChannel,
 } from "./release-channels.ts";
+import { Affiliates } from "./affiliates.ts";
+import { affiliateSellerRoutes } from "./affiliates-api.ts";
 import { teamSellerRoutes } from "./teams-api.ts";
 import { recordIntegrationSignal } from "./activation-pairings.ts";
 import { activationPairingSellerRoutes } from "./activation-pairings-api.ts";
@@ -257,6 +259,7 @@ export async function sellerRoutes(
   }
   await bundleSellerRoutes(app, context, audit);
   await releaseChannelSellerRoutes(app, context, audit);
+  await affiliateSellerRoutes(app, context, audit);
   await teamSellerRoutes(app, context, auth);
   await activationPairingSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
@@ -1213,6 +1216,7 @@ export async function sellerRoutes(
           .string()
           .max(100)
           .default(`sub_local_${randomUUID()}`),
+        affiliateCode: z.string().trim().min(2).max(64).optional(),
       })
       .strict()
       .parse(req.body);
@@ -1220,6 +1224,10 @@ export async function sellerRoutes(
       .where({ tenant_id: tenant.id, id: b.planId })
       .first();
     check(plan, 404, "not_found", "Plan not found.");
+    const affiliates = new Affiliates(db, tenant.id);
+    if (b.affiliateCode) {
+      await affiliates.resolveCode(b.affiliateCode, plan.product_id);
+    }
     const { Billing } = await import("./billing.ts");
     await new Billing(db, licensing, {
       snapshot: async () => ({
@@ -1248,6 +1256,25 @@ export async function sellerRoutes(
         graceDays: config.graceDays,
       },
     }).reconcile(b.subscriptionId);
-    return { ok: true, subscriptionId: b.subscriptionId };
+    let commission: unknown;
+    if (b.affiliateCode) {
+      const license = await db<License>("licenses")
+        .where({ tenant_id: tenant.id, subscription_id: b.subscriptionId })
+        .first();
+      commission = await affiliates.recordCommission({
+        code: b.affiliateCode,
+        orderReference: `in_${b.subscriptionId}`,
+        currency: plan.currency ?? "usd",
+        grossMinor: Number(plan.unit_amount ?? 10000),
+        productId: plan.product_id,
+        licenseId: license?.id ?? null,
+        customerId: license?.customer_id ?? null,
+      });
+    }
+    return {
+      ok: true,
+      subscriptionId: b.subscriptionId,
+      ...(commission ? { commission } : {}),
+    };
   });
 }

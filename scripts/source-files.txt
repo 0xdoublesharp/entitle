@@ -132,6 +132,8 @@ scripts/wordpress-run.mjs
 src/account-management.ts
 src/activation-pairings-api.ts
 src/activation-pairings.ts
+src/affiliates-api.ts
+src/affiliates.ts
 src/agent-export.ts
 src/agent-operations.ts
 src/agent-session.ts
@@ -235,6 +237,7 @@ src/worker-continuation.ts
 tests/JetBrainsScopeTest.java
 tests/accounts-management.test.ts
 tests/adapter-templates.test.ts
+tests/affiliates.test.ts
 tests/agent-coverage.test.ts
 tests/agent-growth-coverage.test.ts
 tests/agent-interfaces-integration.test.ts

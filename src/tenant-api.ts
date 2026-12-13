@@ -22,6 +22,8 @@ import {
   rolloutEligible,
   type ReleaseChannel,
 } from "./release-channels.ts";
+import { Affiliates } from "./affiliates.ts";
+import { affiliatePublicRoutes } from "./affiliates-api.ts";
 import { buildSignedEntitlement } from "./entitlements.ts";
 import { recordIntegrationSignal } from "./activation-pairings.ts";
 import {
@@ -89,6 +91,7 @@ export async function buyerRoutes(
 ) {
   await freeLicenseRoutes(api, context, successfulDownload, reserveDownload);
   await releaseChannelClientRoutes(api, context);
+  await affiliatePublicRoutes(api, context);
   await activationPairingPublicRoutes(api, context);
   await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
@@ -157,6 +160,7 @@ export async function buyerRoutes(
         email: z.email().max(254),
         uiMode: z.enum(["hosted", "elements"]).default("hosted"),
         promotionCode: z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+        affiliateCode: z.string().trim().min(2).max(64).optional(),
         renewLicenseId: z.string().uuid().optional(),
       })
       .strict()
@@ -171,6 +175,20 @@ export async function buyerRoutes(
       "plan_archived",
       "This plan is no longer available for new purchases.",
     );
+    let promotionCode = input.promotionCode;
+    if (input.affiliateCode) {
+      const resolved = await new Affiliates(db, tenant.id).resolveCode(
+        input.affiliateCode,
+        plan.product_id,
+      );
+      if (
+        !promotionCode &&
+        resolved.code.promotion_code &&
+        tenant.allow_promotion_codes === 1
+      ) {
+        promotionCode = resolved.code.promotion_code;
+      }
+    }
     const { customerId, guest } = await checkoutIdentity(auth, req, reply);
     return stripe.checkout(
       plan,
@@ -178,7 +196,7 @@ export async function buyerRoutes(
       customerId,
       input.uiMode,
       guest,
-      { promotionCode: input.promotionCode, renewLicenseId: input.renewLicenseId },
+      { promotionCode, renewLicenseId: input.renewLicenseId },
     );
   });
   api.post("/bundle-offers/:id/checkout", { config: apiLimit(10) }, async (req, reply) => {
