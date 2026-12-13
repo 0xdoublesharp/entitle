@@ -45,35 +45,10 @@ owner-only actions.
 
 ## Named management commands
 
-The following commands accept one JSON file containing the stated fields; omit
-the file when no fields are required. MCP exposes the same operations as typed
-`entitle_op_...` tools. Existing server scopes, tenant checks and hosted feature
-requirements still apply.
-
-| Command | Input and purpose |
-| --- | --- |
-| `promotions-list` | No input. List active Stripe promotion codes. Requires `read`. |
-| `bundle-offers` | No input. List bundle offers and reusable collections. Requires `read`. |
-| `bundle-offer-save` / `bundle-collection-save` | Save the structured [offer or collection](api.md#bundle-offers-and-collections). Requires `catalog:write`. |
-| `bundle-checkout-create` | `{offerId, revision, requestId, productIds, email, uiMode?}`. Starts [bundle checkout](api.md#bundle-checkout). |
-| `licenses-list` | `{productId?, provenance?, status?, expiringWithinDays?, q?, limit?, after?}`. Requires `read`. Pass `nextCursor` as `after` for the next page. |
-| `licenses-export` | `{format?, productId?, provenance?, status?, expiringWithinDays?, q?, output}`. Requires `data:export`. Set `format` to `csv` or `json` and `output` to a new private file path. |
-| `license-detail` | `{id, after?, limit?}`; a license and a page of installations. Follow `nextCursor` until null. |
-| `license-update` | `{id, internalNote?, expiresAt?, siteAllowance?}`. Requires `licenses:write` and at least one field to update. Use `null` to clear the note. Expiration and seat changes apply to complimentary licenses. |
-| `license-installation-deactivate` | `{id, installationId}`; deactivate one installation on a license to free its seat for a customer. Requires `licenses:write`. |
-| `plan-archive` | `{id, archived}`; `true` removes the plan from the catalog and refuses new checkout, and `false` restores it. Existing licenses are unchanged. Requires `catalog:write`. |
-| `license-complimentary` | `{email, productId, siteAllowance, expiresAt, requestId, confirm:true, note?}`; issue an emailed key. Reuse the same request ID and details on an uncertain result. |
-| `job-retry` / `jobs-retry-failed` | `{table, id}` / `{table, limit?}` with `table` of `work` or `emails`. `job-retry TABLE ID` also works. |
-| `platform-job-retry` / `platform-jobs-retry-failed` | The same inputs with `platform_work` or `platform_emails` and the operator token. |
-| `reports` / `operations-settings` | `{days?}` / `{settings:{...}}`; read reports or change thresholds. |
-| `analytics` | No input. Read recurring revenue, retention, and per-product license metrics. Requires `read`. |
-| `webhook-create` / `webhook-rotate` / `webhook-delete` / `webhook-retry` | `{url, events}` / `{id}`. Manage endpoints and deliveries. The [event list](webhooks.md#events-and-payload) includes `license.canceled` and `license.expired`. Save signing secrets when returned. |
-| `export-list` / `export-delete` | No input / `{id}`; inspect or remove export handles. |
-| `catalog` / `activation-status` / `activation-deactivate` / `update-check` | No input, except `{product}` for updates. Status and update checks use `ENTITLE_AUTHORIZATION=Bearer …`. |
-| `product-save` / `release-publish` / `asset-publish` | Structured product, plan and release metadata. Release and asset inputs include a local `file` path; the API performs package and identity validation. |
-| `update-joomla`, `update-electron`, `update-tauri`, `update-sparkle`, `update-jetbrains`, `update-generic` | Native feeds for an installation bearer; XML and YAML return bounded text and 204 means no update. |
-| `installation-release-download` / `installation-asset-download` | Save an entitled package to a new owner-only `output` file using an installation bearer. |
-| `owner-sessions`, `owner-session-revoke`, `owner-sessions-revoke-others`, `owner-sessions-revoke-all` | Inspect or revoke seller sessions; use an interactive owner session. |
+Run `pnpm cli describe` to list structured commands. For the input schema,
+HTTP method and matching MCP tool, run `pnpm cli describe licenses-list`
+or substitute another command name. Discovery works offline without credentials.
+Pass one JSON file to the command. Omit it for an empty input.
 
 Run `pnpm cli licenses-list filters.json` to query a page or
 `pnpm cli licenses-export export.json` to save matching records. Use the
@@ -144,13 +119,8 @@ Do not combine it with seller-session or bearer credentials. CSRF is fetched
 from the API when needed without rewriting the saved session. If validation
 fails after login, `buyer-session-refresh SESSION_FILE` can recheck it.
 
-`buyer-me`, `buyer-notifications`, `buyer-notification-dismiss`,
-`buyer-installation-deactivate`, `buyer-release-download`,
-`buyer-asset-download`, `buyer-data-export`, `buyer-closure-status`,
-`buyer-closure-request`, and `buyer-logout` operate within the signed-in
-customer's permissions. Downloads and data export require an `output` field
-pointing to a new private file. `buyer-key-replace` takes `{id, output}` and
-stores the new key in that file; replacement revokes prior installation tokens.
+Use `pnpm cli describe` to find buyer commands. Save downloads, exports and
+replacement keys to new private files. Replacing a key revokes prior installation tokens.
 The output path is reserved before the request. Do not repeat an uncertain key
 replacement: inspect the account and use its recovery flow. A closure request
 records intent; completion remains the separate operator maintenance procedure.

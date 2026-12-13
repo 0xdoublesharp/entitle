@@ -18,8 +18,5 @@ contributor has authority to license the contribution under MIT. This does not
 open the service contribution process described above.
 Preserve all copyright and third-party notices.
 
-Use the pinned Node/pnpm versions, retain strict checking and the per-module
-100% coverage gate, and use disposable external-service fixtures described in
-the README. Never include credentials, customer data, release packages or run
-evidence in a contribution. Update scripts/source-files.txt when adding source
-files so build distributions include the complete reviewed source.
+Keep credentials, customer data, release packages and run evidence private.
+Use [disposable fixtures](../docs/testing.md#real-integration-fixtures).

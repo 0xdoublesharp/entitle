@@ -20,8 +20,8 @@ mode flags configure the application; they do not grant license rights.
 Keep copyright, license and third-party notices. The build creates
 `/legal/source.tar.gz`, license text downloads and `THIRD-PARTY.txt` for browser
 modules. Its explicit source allowlist excludes private configuration, customer
-records and release artifacts. See [development](development.md#source-distributions)
-for updating packaging when files move.
+records and release artifacts. See the [source allowlist](../scripts/source-files.txt)
+and [distribution checks](../tests/distribution.test.ts).
 
 The external MinIO development fixture is not part of the application image or
 source archive. Review the licenses of the infrastructure and dependencies you

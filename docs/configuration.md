@@ -69,37 +69,11 @@ delete records to bypass the guard. An isolated sandbox child is supported.
 
 ## Runtime roles
 
-`SERVER_ROLE=all` preserves legacy startup: apply bundled migrations, serve HTTP,
-and run the background tick every five seconds. Use this default for local or
-single-service deployments.
-
-`SERVER_ROLE=api` serves HTTP without the background timer. `SERVER_ROLE=worker`
-serves HTTP for internal health checks and runs the background timer. Both roles
-require the existing `knex_migrations` history to contain every bundled migration
-exactly once, with no unknown names. They check it without applying migrations
-or creating migration metadata tables. Missing or incompatible history refuses
-startup and closes the database before opening a listener. These checks compare
-migration names, not migration contents or deployment fingerprints.
-
-`SERVER_ROLE=migrate` applies migrations once and closes the database without
-building the app, opening HTTP, starting a timer or installing server signal
-handlers. Invoke the server module directly, for example
-`SERVER_ROLE=migrate node src/server.ts`, or call the exported `startRuntime()`
-dispatcher. `startServer()` retains its listening-server result for legacy
-callers and rejects `migrate` before opening a database. A successful migration
-returns `{ role: "migrate" }` from `startRuntime()`.
-
-`GET /api/v1/ready` keeps the existing response body and dependency checks. It
-adds the nonsecret `X-Entitle-Server-Role` response header, including on failed
-readiness, and `X-Entitle-Deployment-Slot` when configured. The router must check
-HTTP success, role `api` and its expected slot together. A worker's readiness
-always identifies it as `worker`; a matching slot alone does not qualify it as
-an API candidate. Slots accept only `blue` or `green`; empty values are invalid.
-
-API and worker shutdown remains idempotent, handles SIGINT and SIGTERM, and
-closes the database after HTTP and in-flight worker work finish. Keep exactly
-one worker active across slot transitions; role selection does not coordinate
-worker ownership between processes.
+Use `SERVER_ROLE=all` for a single service. For split deployments,
+run `SERVER_ROLE=migrate node src/server.ts` with writers stopped before
+starting an API on a new schema. API and worker startup check migration
+names only. Follow the [cutover procedure](deployment.md#bluegreen-api-deployment)
+for fingerprint checks, readiness headers and single-worker ownership.
 
 ## Database and filesystem
 

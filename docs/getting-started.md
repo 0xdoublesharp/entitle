@@ -64,7 +64,7 @@ Stripe, and the split web-runtime layout.
 
 ## Run the local fixture
 
-Use the versions pinned in [Development](development.md#toolchain). The helper
+Use the pinned [Node](../.node-version) and [pnpm](../package.json) versions. The helper
 scripts below write disposable output to the `/Volumes/Scratch` volume used by
 this macOS workspace and stop if it is not mounted. On Linux, Windows, or a Mac
 without that volume, use the [manual setup](#manual-setup) instead.
