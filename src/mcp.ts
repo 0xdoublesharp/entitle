@@ -115,7 +115,7 @@ function toolError(error: unknown, fallback: string) {
 
 export function createMcpServer() {
   const server = new Server(
-    { name: "entitle", version: "0.1.0" },
+    { name: "entitle", version: "0.2.0" },
     { capabilities: { tools: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

@@ -83,7 +83,7 @@ const publicHome = () => [
       h(
         "p",
         { class: "intro" },
-        "Give invited customers complimentary licenses or sell monthly or annual subscriptions through your own Stripe account.",
+        "Issue complimentary pilots or sell subscriptions, lifetime licenses, and configurable bundles with promo and affiliate codes through your own Stripe account.",
       ),
       h("div", { class: "button-row hero-actions" }, [
         h(
@@ -134,8 +134,8 @@ const publicHome = () => [
           h("div", { class: "workflow-node workflow-license" }, [
             h("span", { class: "workflow-icon" }, publicIcon(icons.key)),
             h("div", [
-              h("strong", "Email a license key"),
-              h("span", "Customers use it to activate a site or device"),
+              h("strong", "Issue a key or pair keylessly"),
+              h("span", "Customers activate a site or device with a key or browser pairing"),
             ]),
             h(
               "span",
@@ -148,7 +148,7 @@ const publicHome = () => [
             h("span", { class: "workflow-icon" }, publicIcon(icons.box)),
             h("div", [
               h("strong", "Deliver a private update"),
-              h("span", "Entitle checks access on every download"),
+              h("span", "Entitle checks access on every download across release channels"),
             ]),
             h(
               "span",
@@ -164,7 +164,7 @@ const publicHome = () => [
     "section",
     { class: "framework-strip", "aria-label": "Supported framework adapters" },
     [
-      h("p", "Supported frameworks"),
+      h("p", "7 supported update frameworks"),
       h(
         "ul",
         Object.entries(frameworkMarks).map(([name, mark]) =>
@@ -206,7 +206,7 @@ const publicHome = () => [
           h("h3", "Set up your plugin for sale"),
           h(
             "p",
-            "Have your agent create a product, map an existing monthly or annual Stripe price to a paid plan, and publish your release. Or start with a complimentary pilot.",
+            "Have your agent create a product, configure subscription, lifetime, or bundle plans with promo codes, and publish to mainline, beta, dev, or nightly channels.",
           ),
           h(
             "p",
@@ -262,11 +262,11 @@ const publicHome = () => [
           ],
           [
             "Add paid plans",
-            "Connect your Stripe account to sell monthly or annual plans. Entitle issues paid licenses after it confirms payment. Pilot customers can buy a plan separately.",
+            "Connect your Stripe account to sell monthly, annual, or lifetime plans, configurable bundles, and promo or affiliate codes. Entitle issues paid licenses after confirming payment.",
           ],
           [
-            "Ship the next version",
-            "Publish a new release. Customers with active access can update through your integrated updater or download from their account.",
+            "Ship across release channels",
+            "Publish releases to mainline, beta, dev, or nightly channels. Customers with active access update through our official TypeScript or WordPress SDKs, framework adapters, or their account.",
           ],
         ].map(([title, copy]) =>
           h("li", [
@@ -298,33 +298,33 @@ const publicHome = () => [
         [
           [
             icons.key,
-            "Paid and complimentary licenses",
-            "Set a site or device allowance for each license. Track expiration for complimentary licenses and paid access, renewals, refunds, and disputes for subscriptions.",
+            "Subscriptions, lifetime, and bundles",
+            "Sell monthly, annual, or lifetime licenses, configurable product bundles, and complimentary pilots. Set seat allowances and track renewals, refunds, and disputes.",
           ],
           [
             icons.box,
-            "Private release packages",
-            "Publish immutable packages with checksums and framework metadata. Withdraw a release to stop new update offers and downloads for that version.",
+            "Release channels and private packages",
+            "Publish immutable packages with SHA-256 checksums across mainline, beta, dev, and nightly channels for 7 update frameworks, with instant withdrawal when needed.",
           ],
           [
             icons.card,
-            "Checkout and customer billing",
-            "Accept payments into your own Stripe account. Buyers can manage their subscriptions through Stripe Customer Portal.",
+            "Checkout, promos, and affiliates",
+            "Accept payments into your own Stripe account with promo codes, affiliate referral tracking, and Stripe Customer Portal self-service.",
           ],
           [
             icons.chart,
-            "Workspace reports",
-            "See licenses, seats, storage, and successful download responses. Review payment totals by currency and get daily bandwidth reports with Hosted Pro or self-hosting.",
+            "Official SDKs and offline proofs",
+            "Drop in the official @entitle/sdk TypeScript package or WordPress Composer SDK with keyless browser or device pairing and Ed25519 offline feature entitlements.",
           ],
           [
             icons.layers,
-            "Multiple products per workspace",
-            "Manage several apps or plugins together. Each product has its own plans, licenses, and releases. Workspaces keep customer and release data separate.",
+            "Publisher teams and workspaces",
+            "Invite publisher teammates with workspace roles and manage multiple products together, each with separate plans, licenses, releases, and customer data.",
           ],
           [
             icons.code,
-            "Release automation",
-            "Use the API, CLI, or MCP with a scoped API key. Set up a trusted OIDC publisher to release from CI without storing an API key.",
+            "Release automation and reports",
+            "Automate publishing via API, CLI, MCP, or trusted OIDC publishers without static keys, and track licenses, seats, downloads, and payments by currency.",
           ],
         ].map(([icon, title, copy]) =>
           h("article", { class: "home-feature" }, [
@@ -344,7 +344,7 @@ const publicHome = () => [
         h("h2", { id: "wordpress-title" }, "Private updates in WordPress"),
         h(
           "p",
-          "Integrate the WordPress client so licensed sites can install private releases from the standard update screen. The adapter provides compatibility metadata and authenticated downloads. You can keep the free plugin on WordPress.org.",
+          "Drop in the official WordPress Composer SDK so licensed sites can connect keylessly, switch between mainline, beta, dev, and nightly channels, and install checksum-verified releases from the standard WordPress Updates screen. You can keep the free plugin on WordPress.org.",
         ),
         h("a", { href: "/docs#framework-support" }, [
           "Explore WordPress support",
@@ -378,7 +378,7 @@ const publicHome = () => [
         ),
         h(
           "p",
-          "When a license expires, Entitle stops new activations, downloads, and updates. The example clients keep installed features available after expiration and during a licensing-server outage.",
+          "When a license expires, Entitle stops new activations, downloads, and updates. Official SDKs and Ed25519 offline entitlement proofs keep installed features working after expiration and during a licensing-server outage.",
         ),
       ]),
       h("div", { class: "confidence-details" }, [
@@ -547,7 +547,7 @@ const publicHome = () => [
       ...[
         [
           "Can I run a pilot before setting up Stripe?",
-          "Yes. Create a product without a paid plan, publish its release, and issue a complimentary license with an installation allowance and expiration. The customer receives a normal key by email and uses the same activation and update flow. No payment or subscription is created, and workspace limits still apply. Add monthly or annual plans to the same product when you’re ready to sell.",
+          "Yes. Create a product without a paid plan, publish its release, and issue a complimentary license with an installation allowance and expiration. The customer receives a normal key by email and uses the same activation and update flow. No payment or subscription is created, and workspace limits still apply. Add subscription, lifetime, or bundle plans to the same product when you’re ready to sell.",
           "/docs#complimentary-licenses",
           "Set up an invited pilot",
         ],
@@ -565,7 +565,7 @@ const publicHome = () => [
         ],
         [
           "Can I use this beyond WordPress?",
-          "Yes. Choose adapters for Joomla, Electron, Tauri, Sparkle, and JetBrains, or integrate a generic client through the API. WordPress has its own site activation and update flow.",
+          "Yes. Entitle supports 7 update frameworks—WordPress, Joomla, Electron, Tauri, Sparkle, JetBrains, and Generic—plus official TypeScript and WordPress SDKs.",
           "/docs#framework-support",
           "Find your framework",
         ],

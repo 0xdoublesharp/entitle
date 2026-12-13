@@ -534,6 +534,13 @@ repository owns the durable transaction journal, recovery, provisioning and
 operator runbook. A failed or interrupted worker stop retains the journal and
 refuses to start another worker.
 
+Entitle 0.2.0 includes migration 025. It adds release channels and rollout
+state, installation reports, plan and license features, publisher signing keys,
+pairings, team invitations, affiliate records and integration telemetry.
+Existing releases and installations default to mainline. Existing releases
+start at 100% rollout. Schedule the stopped-writer procedure below before
+serving this version on a database at migration 024.
+
 Automatic blue/green releases require the same migration fingerprint as the
 current healthy receipt. API rollback has the same schema guard. For a schema
 change, take a matching backup, stop API/worker writers, apply the explicit
