@@ -1,0 +1,27 @@
+{
+  "name": "@entitle/sdk",
+  "version": "0.1.0",
+  "description": "Official zero-dependency TypeScript/JavaScript SDK for Entitle licensing, release channels, keyless pairing, verified updates, and offline Ed25519 entitlement proofs.",
+  "type": "module",
+  "files": ["dist"],
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}

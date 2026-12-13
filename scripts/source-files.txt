@@ -94,6 +94,11 @@ examples/wordpress/entitle-example/entitle-example.php
 examples/wordpress/tests/client-test.php
 examples/wordpress/tests/wordpress-hook-test.php
 package.json
+packages/sdk/README.md
+packages/sdk/package.json
+packages/sdk/src/index.ts
+packages/sdk/test/sdk.test.ts
+packages/sdk/tsconfig.json
 packages/shared/app-path.ts
 packages/shared/license-search.ts
 packages/shared/package.json
@@ -347,6 +352,7 @@ tests/saas-billing-review.test.ts
 tests/saas-publication-coverage.test.ts
 tests/saas-stripe.test.ts
 tests/sandboxes.test.ts
+tests/sdk-package.test.mjs
 tests/security-review.test.ts
 tests/seller-auth.test.ts
 tests/seller-ui.test.ts
