@@ -189,6 +189,7 @@ src/migrations/021_auth_capabilities.ts
 src/migrations/022_plan_catalog_fields.ts
 src/migrations/023_licensing_commerce_growth.ts
 src/migrations/024_bundle_offers.ts
+src/migrations/025_platform_evolution.ts
 src/oidc-api.ts
 src/oidc-client.ts
 src/oidc-publishing.ts

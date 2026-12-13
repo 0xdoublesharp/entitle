@@ -376,8 +376,9 @@ test("explicit migrate dispatch applies once, closes DB, and never builds/listen
   assert.equal(ctl.signals.listenerCount("SIGTERM"), 0);
   const inspect = createDb(c.databaseUrl);
   try {
-    assert.equal((await inspect("knex_migrations")).length, 24);
+    assert.equal((await inspect("knex_migrations")).length, 25);
     assert.equal(await inspect.schema.hasTable("bundle_orders"), true);
+    assert.equal(await inspect.schema.hasTable("affiliates"), true);
   } finally {
     await inspect.destroy();
   }
@@ -581,8 +582,9 @@ test("start launcher dispatches migrate through the runtime entry", async () => 
     assert.doesNotMatch(output, /listening/i);
     const db = createDb(`sqlite:${data}/db.sqlite`);
     try {
-      assert.equal((await db("knex_migrations")).length, 24);
+      assert.equal((await db("knex_migrations")).length, 25);
       assert.equal(await db.schema.hasTable("bundle_orders"), true);
+      assert.equal(await db.schema.hasTable("affiliates"), true);
     } finally {
       await db.destroy();
     }

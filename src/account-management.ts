@@ -1848,7 +1848,25 @@ export class CustomerAccounts {
       const installations = await tx("installations")
         .where({ tenant_id: tenant })
         .whereIn("license_id", licenseIds)
-        .select("id", "active");
+        .select("id", "active", "installation_id");
+      const installationIds = installations.map((row) =>
+        String(row.installation_id),
+      );
+      if (installationIds.length > 0) {
+        await tx("release_install_reports")
+          .where({ tenant_id: tenant })
+          .whereIn("installation_id", installationIds)
+          .update({ installation_id: `closed-${hash(`${tenant}:${customerId}`)}` });
+      }
+      await tx("activation_pairings")
+        .where({ tenant_id: tenant })
+        .andWhere(function () {
+          this.where({ approved_customer_id: customerId }).orWhereIn(
+            "approved_license_id",
+            licenseIds,
+          );
+        })
+        .delete();
       for (const installation of installations) {
         await tx("installations")
           .where({ tenant_id: tenant, id: installation.id })
@@ -1858,6 +1876,7 @@ export class CustomerAccounts {
             installation_id: random(),
             token_cipher: "",
             active: 0,
+            current_version: null,
           });
         if (installation.active)
           await recordBusinessEvent(

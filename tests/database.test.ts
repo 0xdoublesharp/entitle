@@ -5,6 +5,7 @@ import { createDb, createTenant, migrate, reset, tables, type DB } from "../src/
 import { randomUUID } from "node:crypto";
 import { down } from "../src/migrations/001_initial.ts";
 import { down as downIdentity } from "../src/migrations/002_plugin_identity.ts";
+import { down as downEvolution } from "../src/migrations/025_platform_evolution.ts";
 import { up as workerGrantIndex } from "../src/migrations/017_worker_grant_index.ts";
 import { up as workerPrivacyReceiptIndex } from "../src/migrations/018_worker_privacy_receipt_index.ts";
 import { isolatedDatabase } from "./helpers/database.ts";
@@ -140,6 +141,7 @@ test("SQLite migration preserves constraints and reruns without deleting records
       "022_plan_catalog_fields",
       "023_licensing_commerce_growth",
       "024_bundle_offers",
+      "025_platform_evolution",
     ]);
     await assert.rejects(
       db("plans").insert({
@@ -154,6 +156,7 @@ test("SQLite migration preserves constraints and reruns without deleting records
     );
     await assert.rejects(down(), /Restore a backup/);
     await assert.rejects(downIdentity(), /Restore a backup/);
+    await assert.rejects(downEvolution(), /Restore a backup/);
     assert.equal((await db("products")).length, 1);
   } finally {
     await db.destroy();
@@ -450,7 +453,7 @@ test(
         "Pro 🎹",
       );
       assert.equal((await database("plans")).length, 2);
-      assert.deepEqual(await database("knex_migrations").select("name"), [
+      assert.deepEqual(await database("knex_migrations").orderBy("id").select("name"), [
         { name: "001_initial" },
         { name: "002_plugin_identity" },
         { name: "003_tenants" },
@@ -475,6 +478,7 @@ test(
         { name: "022_plan_catalog_fields" },
         { name: "023_licensing_commerce_growth" },
         { name: "024_bundle_offers" },
+        { name: "025_platform_evolution" },
       ]);
     } finally {
       try {
@@ -529,6 +533,7 @@ test("migration002 upgrades existing products without changing original migratio
       "022_plan_catalog_fields",
       "023_licensing_commerce_growth",
       "024_bundle_offers",
+      "025_platform_evolution",
     ]);
     assert.equal(
       (await db("products").where({ id: "legacy" }).first()).plugin_basename,

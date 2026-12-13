@@ -68,6 +68,13 @@ const historyTables = [
   "operation_notifications",
   "account_closures",
   "account_privacy_receipts",
+  "release_install_reports",
+  "affiliates",
+  "affiliate_codes",
+  "affiliate_commissions",
+  "seller_invitations",
+  "activation_pairings",
+  "integration_telemetry",
 ];
 const baselineAlertIds = [
   "queue_failed",
