@@ -43,6 +43,24 @@ test("the worker refuses invalid budgets and external reads once a write begins"
   assert.throws(() => turn.work(0.5), /Invalid worker apply cost/);
 });
 
+test("worker text budgets count UTF-8 bytes across reads and ignore missing error details", async (t) => {
+  const f = await fixture(t);
+  const turn = new WorkerTurn({
+    db: f.db, secret: f.secret, job: await f.job(), table: "work",
+    tenantId: "primary", maxBytes: Buffer.byteLength("reconcile") + 1,
+  });
+  t.after(() => turn.close());
+  const job = () => f.db("work").where({ tenant_id: "primary", id: "job" });
+  const fields = ["kind", "last_error"];
+  assert.deepEqual(await turn.textRows(job().select(fields), fields), [
+    { kind: "reconcile", last_error: null },
+  ]);
+  await job().update({ last_error: "é" });
+  await assert.rejects(turn.textRows(job().select("last_error"), ["last_error"]), {
+    budget: "maxBytes", observed: 11, limit: 10,
+  });
+});
+
 test("the Stripe HTTP adapter works outside a worker or caller deadline", async (t) => {
   let request: typeof fetch | undefined;
   t.mock.method(Stripe, "createFetchHttpClient", (callback: typeof fetch) => { request = callback; });
