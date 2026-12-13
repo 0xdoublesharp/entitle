@@ -1,13 +1,13 @@
 {
   "name": "@entitle/server",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "build": "cd ../.. && node scripts/build-server.ts"
   },
   "dependencies": {
-    "@0xdoublesharp/adaptive-cache": "0.5.0",
+    "@0xdoublesharp/adaptive-cache": "0.6.0",
     "@0xdoublesharp/lru-cache-clustered": "2.1.6",
     "@aws-sdk/client-s3": "3.1189.0",
     "@entitle/shared": "workspace:*",

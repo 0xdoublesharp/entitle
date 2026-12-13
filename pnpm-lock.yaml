@@ -170,8 +170,8 @@ importers:
   .:
     devDependencies:
       '@0xdoublesharp/adaptive-cache':
-        specifier: 0.5.0
-        version: 0.5.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)
+        specifier: 0.6.0
+        version: 0.6.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)
       '@0xdoublesharp/lru-cache-clustered':
         specifier: 2.1.6
         version: 2.1.6(lru-cache@11.6.0)
@@ -326,8 +326,8 @@ importers:
   apps/server:
     dependencies:
       '@0xdoublesharp/adaptive-cache':
-        specifier: 0.5.0
-        version: 0.5.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)
+        specifier: 0.6.0
+        version: 0.6.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)
       '@0xdoublesharp/lru-cache-clustered':
         specifier: 2.1.6
         version: 2.1.6(lru-cache@11.6.0)
@@ -453,15 +453,24 @@ importers:
         specifier: 3.5.47
         version: 3.5.47(typescript@7.0.2)
 
+  packages/sdk:
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
+        version: 26.6.12
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   packages/shared: {}
 
 packages:
 
-  '@0xdoublesharp/adaptive-cache@0.5.0':
-    resolution: {integrity: sha512-GOvIE4TIukLWF1Ct+GN8pErMT2k83rIR78sY3B2Ri45hF8qpWh5YGCKlMPu+3AMm4r2YnxGeW/mU3bqVPbF35g==}
+  '@0xdoublesharp/adaptive-cache@0.6.0':
+    resolution: {integrity: sha512-fI0myrBvHmWMpt6LH5A8LkThIPnqbyAmp7y0SEBAs9xkX6ftx/7wKNx6j4gfL24hUihX4g6i23UhDVNjfRAFIw==}
     engines: {node: '>=22'}
     peerDependencies:
-      '@0xdoublesharp/lru-cache-clustered': ^2.1.5
+      '@0xdoublesharp/lru-cache-clustered': ^2.1.6
       express: ^4.18.2 || ^5.0.0
       fastify: ^4.0.0 || ^5.12.6
       lru-cache: ^11.0.0
@@ -2487,7 +2496,7 @@ packages:
 
 snapshots:
 
-  '@0xdoublesharp/adaptive-cache@0.5.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)':
+  '@0xdoublesharp/adaptive-cache@0.6.0(@0xdoublesharp/lru-cache-clustered@2.1.6(lru-cache@11.6.0))(express@5.3.0)(fastify@5.12.9)(lru-cache@11.6.0)':
     dependencies:
       debug: 4.4.3
       ioredis: 6.1.1

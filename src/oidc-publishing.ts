@@ -5,17 +5,39 @@ import {
   jwtVerify,
   type JWTPayload,
 } from "jose";
+import { z } from "zod";
 import type { Config } from "./config.ts";
 import { lock, type DB, type Tx, type Tenant } from "./db.ts";
 import { hash, random } from "./crypto.ts";
 import { AppError, check } from "./errors.ts";
 import { tenantAvailable } from "./tenants.ts";
 import {
+  releaseChannelSchema,
+  type ReleaseChannel,
+} from "./release-channels.ts";
+import {
   defaultOidcProviders,
   oidcAudience,
   oidcProvidersSchema,
   publisherInputSchema,
 } from "./oidc-schema.ts";
+
+export function parseAllowedChannels(
+  allowedChannelsJson: string | null | undefined,
+): ReleaseChannel[] {
+  if (!allowedChannelsJson) return ["mainline"];
+  return z
+    .array(releaseChannelSchema)
+    .min(1)
+    .parse(JSON.parse(allowedChannelsJson));
+}
+
+export function oidcChannelAllowed(
+  allowedChannelsJson: string | null | undefined,
+  channel: ReleaseChannel,
+): boolean {
+  return parseAllowedChannels(allowedChannelsJson).includes(channel);
+}
 
 interface Publisher {
   id: string;
@@ -26,6 +48,7 @@ interface Publisher {
   issuer: string;
   subject: string;
   claims: string;
+  allowed_channels: string | null;
   created_at: number;
   revoked_at: number | null;
 }
@@ -97,6 +120,7 @@ export class OidcPublishing {
       publishers: rows.map((row) => ({
         ...row,
         claims: JSON.parse(row.claims) as Record<string, unknown>,
+        allowedChannels: parseAllowedChannels(row.allowed_channels),
       })),
     };
   }
@@ -174,6 +198,9 @@ export class OidcPublishing {
         issuer: provider.issuer,
         subject: value.subject,
         claims: JSON.stringify(value.claims),
+        allowed_channels: value.allowedChannels
+          ? JSON.stringify(value.allowedChannels)
+          : null,
         created_at: Date.now(),
         revoked_at: null,
       };
@@ -189,6 +216,7 @@ export class OidcPublishing {
       return {
         ...publisher,
         claims: value.claims,
+        allowedChannels: parseAllowedChannels(publisher.allowed_channels),
         audience: oidcAudience(this.config.origin, tenant.slug),
       };
     });
@@ -343,9 +371,35 @@ export class OidcPublishing {
       expiresAt,
       scopes: ["releases:write"],
       productId: publisher.product_id,
+      allowedChannels: parseAllowedChannels(publisher.allowed_channels),
     };
   }
-  async authorize(tx: Tx, token: string, tenantId: string, product: string) {
+  async session(tx: Tx, token: string, tenantId: string) {
+    if (!/^DE-CI-[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
+    const session = await tx("oidc_sessions")
+      .where({ id: hash(token), tenant_id: tenantId })
+      .andWhere("expires_at", ">", Date.now())
+      .first();
+    const publisher =
+      session &&
+      (await tx<Publisher>("oidc_publishers")
+        .where({ id: session.publisher_id, tenant_id: tenantId })
+        .whereNull("revoked_at")
+        .first());
+    if (!publisher) return undefined;
+    return {
+      publisherId: publisher.id,
+      productId: publisher.product_id,
+      allowedChannels: parseAllowedChannels(publisher.allowed_channels),
+    };
+  }
+  async authorize(
+    tx: Tx,
+    token: string,
+    tenantId: string,
+    product: string,
+    channel?: ReleaseChannel,
+  ) {
     check(
       /^DE-CI-[A-Za-z0-9_-]{43}$/.test(token),
       403,
@@ -379,6 +433,13 @@ export class OidcPublishing {
       "oidc_denied",
       "CI publishing credentials are expired, revoked or do not permit this product.",
     );
+    if (channel !== undefined)
+      check(
+        oidcChannelAllowed(publisher.allowed_channels, channel),
+        403,
+        "oidc_channel_denied",
+        "CI publishing credentials do not permit this release channel.",
+      );
     return publisher.id;
   }
 }

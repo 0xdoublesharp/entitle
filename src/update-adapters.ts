@@ -25,7 +25,7 @@ export interface UpdateInput {
     name: string;
     frameworkConfig: Record<string, unknown>;
   };
-  release: { version: string; changelog: string; published_at: number };
+  release: { id?: string; channel?: string; version: string; changelog: string; published_at: number };
   assets: readonly UpdateAsset[];
   /** Credential-free immutable Joomla metadata reload URL. */
   detailsUrl?: string;
@@ -154,6 +154,7 @@ export function renderUpdate(input: UpdateInput): RenderedUpdate {
       return {
         contentType: "application/json; charset=utf-8",
         body: {
+          ...(input.release.id ? { releaseId: input.release.id, channel: input.release.channel } : {}),
           version: input.release.version,
           notes: input.release.changelog,
           publishedAt: new Date(input.release.published_at).toISOString(),

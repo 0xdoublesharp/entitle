@@ -33,10 +33,19 @@ import {
   MAX_ARTIFACT_BYTES,
   type ArtifactStore,
 } from "./storage.ts";
+import {
+  releaseChannelSchema,
+  rolloutEligible,
+  validateRolloutPercent,
+  validateVersionForChannel,
+  type ReleaseChannel,
+} from "./release-channels.ts";
 export interface AssetPublication extends AssetMetadata {
   product: string;
   version: string;
   file: string;
+  channel?: ReleaseChannel | undefined;
+  rolloutPercent?: number | undefined;
 }
 export class Artifacts {
   readonly db: DB;
@@ -102,13 +111,13 @@ export class Artifacts {
     authorize?: (tx: Tx, commit?: boolean) => Promise<void>,
   ): Promise<{ release: Release; asset: ReleaseAsset }> {
     input = { ...input };
-    check(
-      semver.valid(input.version) === input.version &&
-        semver.prerelease(input.version) === null,
-      400,
-      "invalid_version",
-      "Release version must be stable semantic versioning.",
-    );
+    const channel: ReleaseChannel =
+      input.channel === undefined
+        ? "mainline"
+        : releaseChannelSchema.parse(input.channel);
+    const rolloutPercent = input.rolloutPercent ?? 100;
+    validateRolloutPercent(rolloutPercent);
+    validateVersionForChannel(input.version, channel);
     const product = await this.db("products")
       .where({ tenant_id: this.tenant.id, slug: input.product })
       .first();
@@ -302,6 +311,12 @@ export class Artifacts {
             "Release notes are immutable.",
           );
           check(
+            release.channel === channel,
+            409,
+            "release_channel_changed",
+            "Release channel cannot change when adding targets.",
+          );
+          check(
             !(await tx("release_assets")
               .where({
                 tenant_id: this.tenant.id,
@@ -332,6 +347,9 @@ export class Artifacts {
             min_php: "",
             min_free: "",
             tested: "",
+            channel,
+            rollout_percent: rolloutPercent,
+            rollout_paused: 0,
           };
           await tx("releases").insert(release);
         }
@@ -380,22 +398,53 @@ export class Artifacts {
   async latest(
     productId: string,
     target?: string,
+    options?: {
+      channel?: ReleaseChannel | undefined;
+      installationId?: string | undefined;
+    },
   ): Promise<{ release: Release; assets: ReleaseAsset[] } | undefined> {
+    const channel = options?.channel ?? "mainline";
+    const installationId = options?.installationId;
     const eligible = this.db<Release>("releases")
-      .where({ tenant_id: this.tenant.id, product_id: productId, withdrawn: 0 })
+      .where({
+        tenant_id: this.tenant.id,
+        product_id: productId,
+        withdrawn: 0,
+        channel,
+        rollout_paused: 0,
+      })
+      .andWhere("rollout_percent", ">", 0)
       .andWhere("published_at", "<=", Date.now());
     const matchingAssets = this.db("release_assets")
       .select("release_id")
       .where({ tenant_id: this.tenant.id })
       .whereRaw("?? = ??", ["release_assets.release_id", "releases.id"]);
     if (target !== undefined) matchingAssets.andWhere({ target });
-    const releases = await eligible
-      .clone()
-      .whereExists(matchingAssets)
-      .select("id", "version");
+    const releases: Array<
+      Pick<Release, "id" | "version" | "rollout_percent" | "rollout_paused">
+    > =
+      installationId === undefined
+        ? await eligible
+            .clone()
+            .whereExists(matchingAssets)
+            .select("id", "version")
+        : await eligible
+            .clone()
+            .whereExists(matchingAssets)
+            .select("id", "version", "rollout_percent", "rollout_paused");
     for (const candidate of releases.sort((a, b) =>
       semver.rcompare(a.version, b.version),
     )) {
+      if (
+        installationId !== undefined &&
+        !rolloutEligible(
+          installationId,
+          candidate.id,
+          Number(candidate.rollout_percent),
+          Number(candidate.rollout_paused),
+        )
+      )
+        continue;
       const query = this.db<ReleaseAsset>("release_assets").where({
         tenant_id: this.tenant.id,
         release_id: candidate.id,

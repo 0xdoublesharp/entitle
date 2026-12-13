@@ -292,6 +292,21 @@ export function mountCustomerApp(
         if (license) selectRenewal(license);
       });
       const loginSentTo = ref("");
+      const pairingEntry = window.location.hash === "#pair";
+      const pairCode = ref("");
+      interface Pairing {
+        userCode: string;
+        productId: string;
+        productName: string;
+        installationId: string;
+        installationLabel: string | null;
+        siteUrl: string | null;
+      }
+      const pairing = ref<Pairing | null>(null);
+      const clearPairing = () => {
+        pairing.value = null;
+        pairCode.value = "";
+      };
       const newKey = ref<{ licenseId: string; value: string } | null>(null);
       const keyInput = ref<HTMLInputElement>();
       const confirmation = ref<{
@@ -302,6 +317,7 @@ export function mountCustomerApp(
       } | null>(null);
 
       const clearBuyer = () => {
+        clearPairing();
         account.value = null;
         api.csrfToken = "";
         privacyOpen.value = false;
@@ -409,6 +425,62 @@ export function mountCustomerApp(
         } finally {
           busy.value = "";
         }
+      };
+      const renderPairing = (licenses: License[]) => {
+        const request = pairing.value;
+        const code = pairCode.value.toUpperCase().replace(/[\s-]/g, "");
+        const ready = /^[A-HJ-NP-Z2-9]{8}$/.test(code) && !interactionBusy();
+        const review = (event: Event) => {
+          event.preventDefault();
+          if (!ready) return;
+          void run("review-connection", async () => {
+            const formatted = code.slice(0, 4) + "-" + code.slice(4);
+            pairing.value = await api.get<Pairing>("/account/pairings/" + formatted);
+          });
+        };
+        const decide = (licenseId?: string) =>
+          void run("decide-connection", async () => {
+            const path = "/account/pairings/" + encodeURIComponent(request!.userCode);
+            if (licenseId) await api.post(path + "/approve", { licenseId });
+            else await api.post(path + "/deny", {});
+            clearPairing();
+            notice.value = licenseId
+              ? "Connection approved. Return to your app or site to finish connecting."
+              : "Connection denied.";
+          });
+        const eligible = request
+          ? licenses.filter((license) => license.product_id === request.productId && license.entitled)
+          : [];
+        const disabled = interactionBusy();
+        return h("details", { id: "pair", class: "account-pairing", open: pairingEntry }, [
+          h("summary", disclosureLabel("Connect a device or site", icons.key)),
+          request
+            ? h("div", [
+                h("h3", request.productName),
+                h("p", `${request.userCode} · ${request.installationLabel || request.installationId}`),
+                request.siteUrl && h("p", request.siteUrl),
+                h("p", "Only approve a connection you started on this device or site."),
+                !eligible.length && h("p", "No active license for this product on this account."),
+                h("div", { class: "button-row" }, [
+                  ...eligible.map((license) =>
+                    button(`Approve ${license.plan_name} (${license.id})`, () => decide(license.id), { disabled }),
+                  ),
+                  button("Deny connection", () => decide(), { disabled }),
+                  button("Enter another code", clearPairing, { disabled, class: "button-secondary" }),
+                ]),
+              ])
+            : h("form", { onSubmit: review }, [
+                h("label", { for: "pair-code" }, "Enter the code shown in your app or site"),
+                h("input", {
+                  id: "pair-code", value: pairCode.value, placeholder: "ABCD-2345",
+                  autocomplete: "off", maxlength: 16, disabled,
+                  onInput: (event: Event) => {
+                    pairCode.value = (event.target as HTMLInputElement).value;
+                  },
+                }),
+                h("button", { type: "submit", disabled: !ready }, "Review connection"),
+              ]),
+        ]);
       };
       const requestLogin = (event: Event) => {
         event.preventDefault();
@@ -968,6 +1040,7 @@ export function mountCustomerApp(
                                   { class: "metadata-chip" },
                                   release.version,
                                 ),
+                                release.channel && h("span", { class: "metadata-chip" }, `Channel: ${release.channel}`),
                               ]),
                               h(
                                 "p",
@@ -1333,6 +1406,7 @@ export function mountCustomerApp(
                               ),
                           ]),
                         ]),
+                        renderPairing(account.value.licenses),
                         h(
                           "details",
                           {
@@ -1435,7 +1509,9 @@ export function mountCustomerApp(
                             ),
                             h(
                               "p",
-                              "Enter the email address you used for your license.",
+                              pairingEntry
+                                ? "Sign in to connect your device or site. Then open Connect a device or site and enter the code shown in your app."
+                                : "Enter the email address you used for your license.",
                             ),
                             h("form", { onSubmit: requestLogin }, [
                               h(

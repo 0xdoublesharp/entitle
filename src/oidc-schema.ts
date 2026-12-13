@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { releaseChannelSchema } from "./release-channels.ts";
 
 const exact = z
   .string()
@@ -84,6 +85,7 @@ export const publisherInputSchema = z
         "Use up to twenty additional identity claims.",
       )
       .default({}),
+    allowedChannels: z.array(releaseChannelSchema).min(1).max(5).optional(),
   })
   .strict();
 

@@ -34,6 +34,10 @@ re-enroll credentials before changing domains.
    enter the repository, its numeric repository and owner IDs, the exact Git ref
    (for example `refs/heads/main`), and workflow path. Find the IDs with
    `gh api repos/OWNER/REPO --jq '{repository_id: .id, repository_owner_id: .owner.id}'`.
+   Choose the subject format that matches your workflow's `sub` claim. For
+   [GitHub immutable subjects](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims),
+   select **Names with immutable IDs**. Check the preview before approving.
+   The workflow path still uses the repository name without IDs.
 3. Verify with an eligible passkey or hardware key, and save.
    Copy the publisher ID and audience into your CI configuration. They are public
    configuration values.

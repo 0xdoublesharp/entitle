@@ -32,6 +32,16 @@ import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
 import { isSupportedPlanPrice, promotionCoupon } from "./stripe.ts";
 import { bundleSellerRoutes } from "./bundle-offer-api.ts";
+import {
+  releaseChannelSchema,
+  releaseChannelSellerRoutes,
+  type ReleaseChannel,
+} from "./release-channels.ts";
+import { Affiliates } from "./affiliates.ts";
+import { affiliateSellerRoutes } from "./affiliates-api.ts";
+import { teamSellerRoutes } from "./teams-api.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
+import { activationPairingSellerRoutes } from "./activation-pairings-api.ts";
 const slug = z
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
@@ -125,30 +135,42 @@ export async function sellerRoutes(
     );
     const mutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
     const bundleCatalogMutation = route.endsWith("/bundle-offers") || route.endsWith("/bundle-collections");
-    const interactive =
+    const ownerInteractive =
       route.includes("/keys") ||
       route.includes("/stripe/") ||
       route.includes("/platform/") ||
       route.includes("/commerce/") ||
       route.includes("/sandbox");
-    const scope =
-      route.includes("/operations/") ||
-      route.includes("/webhooks") ||
-      route.includes("/webhook-deliveries/")
-        ? mutation
-          ? "operations:write"
-          : "read"
-        : !mutation
-          ? route.endsWith("/licenses/export")
-            ? "data:export"
+    const teamRoute = route.includes("/team");
+    const interactive = ownerInteractive || teamRoute;
+    const scope = ownerInteractive
+      ? "owner:only"
+      : teamRoute
+        ? "read"
+        : route.includes("/operations/") ||
+            route.includes("/webhooks") ||
+            route.includes("/webhook-deliveries/")
+          ? mutation
+            ? "operations:write"
             : "read"
-          : route.endsWith("/products") || route.includes("/plans/") || bundleCatalogMutation
-            ? "catalog:write"
-            : route.includes("/releases/") || route.includes("/assets/")
-              ? "releases:write"
-              : route.includes("/licenses/") || route.includes("/local/")
-                ? "licenses:write"
-                : "billing:reconcile";
+          : !mutation
+            ? route.endsWith("/licenses/export") ||
+              route.endsWith("/affiliate-commissions/export")
+              ? "data:export"
+              : "read"
+            : route.endsWith("/products") ||
+                route.includes("/plans/") ||
+                bundleCatalogMutation ||
+                route.includes("/affiliates") ||
+                route.includes("/affiliate-codes")
+              ? "catalog:write"
+              : route.includes("/releases/") ||
+                  route.includes("/assets/") ||
+                  route.includes("/channels/")
+                ? "releases:write"
+                : route.includes("/licenses/") || route.includes("/local/")
+                  ? "licenses:write"
+                  : "billing:reconcile";
     await auth.tenant(req, s.tenant.slug, mutation, !interactive, scope);
     if (
       !route.includes("/platform/") &&
@@ -236,6 +258,10 @@ export async function sellerRoutes(
     });
   }
   await bundleSellerRoutes(app, context, audit);
+  await releaseChannelSellerRoutes(app, context, audit);
+  await affiliateSellerRoutes(app, context, audit);
+  await teamSellerRoutes(app, context, auth);
+  await activationPairingSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
     const { db, tenant, config } = context(req);
     const products = await db("products").where({ tenant_id: tenant.id });
@@ -251,7 +277,15 @@ export async function sellerRoutes(
     }
     const availableReleases = await db("releases")
       .where({ tenant_id: tenant.id })
-      .select("id", "product_id", "version", "withdrawn");
+      .select(
+        "id",
+        "product_id",
+        "version",
+        "withdrawn",
+        "channel",
+        "rollout_percent",
+        "rollout_paused",
+      );
     const assets = Map.groupBy(
       await db("release_assets").where({ tenant_id: tenant.id }),
       (asset) => asset.release_id,
@@ -775,6 +809,8 @@ export async function sellerRoutes(
             minPhp: z.string().max(60).default("8.0"),
             minFree: z.string().max(60).default("0.0.0"),
             tested: z.string().max(60).default("0.0.0"),
+            channel: releaseChannelSchema.default("mainline"),
+            rolloutPercent: z.number().int().min(0).max(100).default(100),
           })
           .strict()
           .parse(decoded);
@@ -788,11 +824,22 @@ export async function sellerRoutes(
               ...metadata,
               file,
             },
-            await auth.publicationAuthorization(req, context(req).tenant.id),
+            await auth.publicationAuthorization(
+              req,
+              context(req).tenant.id,
+              metadata.channel,
+            ),
+          );
+          await recordIntegrationSignal(
+            context(req).db,
+            context(req).tenant.id,
+            release.product_id,
+            "release",
           );
           await audit(req, "release.published", {
             release_id: release.id,
             product_id: release.product_id,
+            channel: metadata.channel,
           });
           return release;
         } finally {
@@ -846,7 +893,22 @@ export async function sellerRoutes(
             .where({ tenant_id: tenant.id, slug: params.product })
             .first();
           check(product, 404, "not_found", "Product not found.");
-          const metadata = validateAssetMetadata(product.framework, decoded);
+          let channel: ReleaseChannel = "mainline";
+          let rolloutPercent = 100;
+          let assetDecoded: unknown = decoded;
+          if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+            const raw = { ...(decoded as Record<string, unknown>) };
+            if (raw.channel !== undefined) {
+              channel = releaseChannelSchema.parse(raw.channel);
+              delete raw.channel;
+            }
+            if (raw.rolloutPercent !== undefined) {
+              rolloutPercent = z.number().int().min(0).max(100).parse(raw.rolloutPercent);
+              delete raw.rolloutPercent;
+            }
+            assetDecoded = raw;
+          }
+          const metadata = validateAssetMetadata(product.framework, assetDecoded);
           const directory = await mkdtemp(join(config.storage, ".upload-"));
           try {
             const file = join(directory, "artifact");
@@ -937,15 +999,24 @@ export async function sellerRoutes(
               {
                 ...params,
                 ...metadata,
+                channel,
+                rolloutPercent,
                 file,
               },
-              await auth.publicationAuthorization(req, tenant.id),
+              await auth.publicationAuthorization(req, tenant.id, channel),
+            );
+            await recordIntegrationSignal(
+              db,
+              tenant.id,
+              result.release.product_id,
+              "release",
             );
             await audit(req, "asset.published", {
               release_id: result.release.id,
               asset_id: result.asset.id,
               product_id: result.release.product_id,
               target: result.asset.target,
+              channel,
             });
             return result;
           } finally {
@@ -1145,6 +1216,7 @@ export async function sellerRoutes(
           .string()
           .max(100)
           .default(`sub_local_${randomUUID()}`),
+        affiliateCode: z.string().trim().min(2).max(64).optional(),
       })
       .strict()
       .parse(req.body);
@@ -1152,6 +1224,10 @@ export async function sellerRoutes(
       .where({ tenant_id: tenant.id, id: b.planId })
       .first();
     check(plan, 404, "not_found", "Plan not found.");
+    const affiliates = new Affiliates(db, tenant.id);
+    if (b.affiliateCode) {
+      await affiliates.resolveCode(b.affiliateCode, plan.product_id);
+    }
     const { Billing } = await import("./billing.ts");
     await new Billing(db, licensing, {
       snapshot: async () => ({
@@ -1180,6 +1256,25 @@ export async function sellerRoutes(
         graceDays: config.graceDays,
       },
     }).reconcile(b.subscriptionId);
-    return { ok: true, subscriptionId: b.subscriptionId };
+    let commission: unknown;
+    if (b.affiliateCode) {
+      const license = await db<License>("licenses")
+        .where({ tenant_id: tenant.id, subscription_id: b.subscriptionId })
+        .first();
+      commission = await affiliates.recordCommission({
+        code: b.affiliateCode,
+        orderReference: `in_${b.subscriptionId}`,
+        currency: plan.currency ?? "usd",
+        grossMinor: Number(plan.unit_amount ?? 10000),
+        productId: plan.product_id,
+        licenseId: license?.id ?? null,
+        customerId: license?.customer_id ?? null,
+      });
+    }
+    return {
+      ok: true,
+      subscriptionId: b.subscriptionId,
+      ...(commission ? { commission } : {}),
+    };
   });
 }

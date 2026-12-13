@@ -46,7 +46,7 @@ export async function freeLicenseRoutes(
       return product;
     };
     const releaseFor = async (req: FastifyRequest, productId: string) => {
-      const release = await context(req).releases.latest(productId);
+      const release = await context(req).releases.latest(productId, { fullyRolledOut: true });
       check(release, 503, "release_unavailable", "A Pro download is not available yet. Please try again later.");
       return release;
     };
@@ -100,7 +100,8 @@ export async function freeLicenseRoutes(
         403, "invalid_download", "Unlock your download again with your license key.");
       const license = await db<License>("licenses").where({ tenant_id: tenant.id, product_id: product.id, id: ticket.licenseId, key_hash: ticket.keyHash }).first();
       check(license && licensing.entitled(license), 403, "invalid_license", "This key does not have Pro download access.");
-      const release = await db<Release>("releases").where({ tenant_id: tenant.id, product_id: product.id, id: ticket.releaseId, withdrawn: 0 })
+      const release = await db<Release>("releases").where({ tenant_id: tenant.id, product_id: product.id, id: ticket.releaseId,
+        withdrawn: 0, channel: "mainline", rollout_paused: 0, rollout_percent: 100 })
         .andWhere("published_at", "<=", Date.now()).first();
       check(release, 404, "release_unavailable", "This Pro download is no longer available. Unlock the latest release.");
       reserveDownload(req, reply, Number(release.size));

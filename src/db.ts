@@ -57,6 +57,7 @@ const migrationNames = [
   "022_plan_catalog_fields",
   "023_licensing_commerce_growth",
   "024_bundle_offers",
+  "025_platform_evolution",
 ] as const;
 
 // Knex's migration listing can create its metadata tables. Serving roles only
@@ -131,13 +132,22 @@ export async function migrate(db: DB) {
                                                     ? import("./migrations/022_plan_catalog_fields.ts")
                                                     : m === "023_licensing_commerce_growth"
                                                       ? import("./migrations/023_licensing_commerce_growth.ts")
-                                                      : import("./migrations/024_bundle_offers.ts"),
+                                                      : m === "024_bundle_offers"
+                                                        ? import("./migrations/024_bundle_offers.ts")
+                                                        : import("./migrations/025_platform_evolution.ts"),
     },
   });
 }
 
 export const tables = [
   "auth_hardware_approvals",
+  "integration_telemetry",
+  "activation_pairings",
+  "seller_invitations",
+  "affiliate_commissions",
+  "affiliate_codes",
+  "affiliates",
+  "release_install_reports",
   "auth_recoveries",
   "passkey_login_challenges",
   "seller_factor_challenges",
@@ -206,6 +216,8 @@ export async function reset(db: DB) {
       collect_tax_id: 0,
       collect_billing_address: 0,
       allow_promotion_codes: 0,
+      signing_public_key: null,
+      signing_private_key_cipher: null,
       archived_at: null,
       slug: "primary",
       name: "Primary",
@@ -287,6 +299,7 @@ export interface License {
   refund_revoked: number;
   suspended: number;
   lock_version: number;
+  feature_overrides?: string | null;
 }
 export interface Installation {
   tenant_id: string;
@@ -299,6 +312,8 @@ export interface Installation {
   token_hash: string;
   token_cipher: string;
   label?: string | null;
+  channel?: string;
+  current_version?: string | null;
 }
 export interface Customer {
   tenant_id: string;
@@ -317,6 +332,7 @@ export interface Plan {
   currency?: string | null;
   billing_interval?: string | null;
   archived_at?: number | null;
+  features?: string | null;
 }
 export interface Release {
   tenant_id: string;
@@ -332,6 +348,9 @@ export interface Release {
   min_php: string;
   min_free: string;
   tested: string;
+  channel?: string;
+  rollout_percent?: number;
+  rollout_paused?: number;
 }
 export interface Job {
   tenant_id: string;

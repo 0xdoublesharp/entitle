@@ -1,6 +1,7 @@
 import { freeLicenseRoutes } from "./free-license-api.ts";
 import type { ReadCache } from "./read-cache.ts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import semver from "semver";
 import { z } from "zod";
 import type { DB, Tenant, License, Installation, Release, Plan } from "./db.ts";
 import type { Config } from "./config.ts";
@@ -15,6 +16,20 @@ import { Auth, bearer } from "./auth.ts";
 import { AppError, check } from "./errors.ts";
 import { publicBundleOffers } from "./bundle-offers.ts";
 import { bundleCheckoutInput } from "./bundle-orders.ts";
+import {
+  releaseChannelClientRoutes,
+  releaseChannelSchema,
+  rolloutEligible,
+  type ReleaseChannel,
+} from "./release-channels.ts";
+import { Affiliates } from "./affiliates.ts";
+import { affiliatePublicRoutes } from "./affiliates-api.ts";
+import { buildSignedEntitlement } from "./entitlements.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
+import {
+  activationPairingBuyerRoutes,
+  activationPairingPublicRoutes,
+} from "./activation-pairings-api.ts";
 
 export interface TenantServices {
   reads: ReadCache;
@@ -75,6 +90,10 @@ export async function buyerRoutes(
   ) => void,
 ) {
   await freeLicenseRoutes(api, context, successfulDownload, reserveDownload);
+  await releaseChannelClientRoutes(api, context);
+  await affiliatePublicRoutes(api, context);
+  await activationPairingPublicRoutes(api, context);
+  await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
     const { db, tenant, config } = context(req);
     const products = await db("products")
@@ -141,6 +160,7 @@ export async function buyerRoutes(
         email: z.email().max(254),
         uiMode: z.enum(["hosted", "elements"]).default("hosted"),
         promotionCode: z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+        affiliateCode: z.string().trim().min(2).max(64).optional(),
         renewLicenseId: z.string().uuid().optional(),
       })
       .strict()
@@ -155,6 +175,20 @@ export async function buyerRoutes(
       "plan_archived",
       "This plan is no longer available for new purchases.",
     );
+    let promotionCode = input.promotionCode;
+    if (input.affiliateCode) {
+      const resolved = await new Affiliates(db, tenant.id).resolveCode(
+        input.affiliateCode,
+        plan.product_id,
+      );
+      if (
+        !promotionCode &&
+        resolved.code.promotion_code &&
+        tenant.allow_promotion_codes === 1
+      ) {
+        promotionCode = resolved.code.promotion_code;
+      }
+    }
     const { customerId, guest } = await checkoutIdentity(auth, req, reply);
     return stripe.checkout(
       plan,
@@ -162,7 +196,7 @@ export async function buyerRoutes(
       customerId,
       input.uiMode,
       guest,
-      { promotionCode: input.promotionCode, renewLicenseId: input.renewLicenseId },
+      { promotionCode, renewLicenseId: input.renewLicenseId },
     );
   });
   api.post("/bundle-offers/:id/checkout", { config: apiLimit(10) }, async (req, reply) => {
@@ -191,17 +225,62 @@ export async function buyerRoutes(
       })
       .strict()
       .parse(req.body);
-    return context(req).licensing.activate(
+    const { db, tenant, config, licensing } = context(req);
+    const activated = await licensing.activate(
       b.key,
       b.installationId,
       b.siteUrl,
       b.product,
       b.installationLabel,
     );
+    const license = (await db<License>("licenses")
+      .where({ tenant_id: tenant.id, id: activated.licenseId })
+      .first())!;
+    const effective = await licensing.effective(license);
+    await recordIntegrationSignal(
+      db,
+      tenant.id,
+      effective.product_id,
+      "activation",
+    );
+    const signed = await buildSignedEntitlement(
+      db,
+      tenant,
+      config.secret,
+      effective,
+      b.product,
+      activated.installationId,
+    );
+    return {
+      ...activated,
+      features: signed.payload.features,
+      entitlementProof: signed.proof,
+    };
   });
-  api.get("/activation", { config: apiLimit(60) }, async (req) =>
-    context(req).licensing.status(bearer(req)),
-  );
+  api.get("/activation", { config: apiLimit(60) }, async (req) => {
+    const { db, tenant, config, licensing } = context(req);
+    const token = bearer(req);
+    const { license, installation } = await licensing.resolve(token);
+    const status = await licensing.status(token);
+    const product = (await db("products")
+      .where({ tenant_id: tenant.id, id: license.product_id })
+      .first("slug"))!;
+    const signed = await buildSignedEntitlement(
+      db,
+      tenant,
+      config.secret,
+      license,
+      product.slug,
+      installation.installation_id,
+    );
+    return {
+      ...status,
+      channel: installation.channel!,
+      currentVersion: installation.current_version ?? null,
+      features: signed.payload.features,
+      entitlementProof: signed.proof,
+    };
+  });
   api.post("/deactivate", { config: apiLimit(30) }, async (req) => {
     empty.parse(req.body);
     await context(req).licensing.deactivate(bearer(req));
@@ -210,7 +289,18 @@ export async function buyerRoutes(
   api.get("/updates/:product", { config: apiLimit(60) }, async (req, reply) => {
     const { db, tenant, licensing, releases, config } = context(req);
     const { product } = z.object({ product: bounded }).parse(req.params);
-    const { license } = await licensing.resolve(bearer(req));
+    const query = z
+      .object({
+        channel: releaseChannelSchema.optional(),
+        currentVersion: z
+          .string()
+          .max(60)
+          .refine((v) => semver.valid(v) === v)
+          .optional(),
+      })
+      .strict()
+      .parse(req.query);
+    const { license, installation } = await licensing.resolve(bearer(req));
     check(
       licensing.entitled(license),
       403,
@@ -227,9 +317,24 @@ export async function buyerRoutes(
       "framework_mismatch",
       "Use this product's framework update feed.",
     );
-    const release = await releases.latest(p.id);
+    await recordIntegrationSignal(db, tenant.id, p.id, "update_check");
+    if (
+      query.currentVersion !== undefined &&
+      installation.current_version !== query.currentVersion
+    ) {
+      await db("installations")
+        .where({ tenant_id: tenant.id, id: installation.id })
+        .update({ current_version: query.currentVersion });
+    }
+    const channel = (query.channel ?? installation.channel!) as ReleaseChannel;
+    const release = await releases.latest(p.id, {
+      channel,
+      installationId: installation.installation_id,
+    });
     if (!release) return reply.code(204).send();
     return {
+      release_id: release.id,
+      channel: release.channel!,
       name: p.name,
       slug: p.slug,
       version: release.version,
@@ -247,6 +352,7 @@ export async function buyerRoutes(
     reply: FastifyReply,
     license: License,
     releaseId: string,
+    installationId?: string,
   ) {
     const { db, tenant, licensing, releases } = context(req);
     check(
@@ -273,7 +379,10 @@ export async function buyerRoutes(
       })
       .andWhere("published_at", "<=", Date.now())
       .first();
-    check(release, 404, "not_found", "Release not found or withdrawn.");
+    check(
+      release && rolloutEligible(installationId, release.id, Number(release.rollout_percent), Number(release.rollout_paused)),
+      404, "not_found", "Release not found or withdrawn.",
+    );
     reserveDownload(req, reply, Number(release.size));
     const bytes = await releases.read(release);
     reply
@@ -298,8 +407,8 @@ export async function buyerRoutes(
     { exposeHeadRoute: false, config: apiLimit(30) },
     async (req, reply) => {
       const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-      const { license } = await context(req).licensing.resolve(bearer(req));
-      return artifact(req, reply, license, id);
+      const { license, installation } = await context(req).licensing.resolve(bearer(req));
+      return artifact(req, reply, license, id, installation.installation_id);
     },
   );
   api.post("/auth/request", { config: apiLimit(5) }, async (req) => {
@@ -397,13 +506,14 @@ export async function buyerRoutes(
     const now = Date.now();
     const visibleReleases = () =>
       db("releases")
-        .where({ tenant_id: tenant.id, withdrawn: 0 })
+        .where({ tenant_id: tenant.id, withdrawn: 0, rollout_paused: 0, rollout_percent: 100 })
         .whereIn("product_id", ownedLicenses().select("product_id"))
         .andWhere("published_at", "<=", now);
     const availableReleases = await visibleReleases().select(
       "id",
       "product_id",
       "version",
+      "channel",
       "changelog",
       "checksum",
       "min_wp",

@@ -94,11 +94,23 @@ examples/wordpress/entitle-example/entitle-example.php
 examples/wordpress/tests/client-test.php
 examples/wordpress/tests/wordpress-hook-test.php
 package.json
+packages/sdk/README.md
+packages/sdk/package.json
+packages/sdk/src/index.ts
+packages/sdk/test/sdk.test.ts
+packages/sdk/tsconfig.json
 packages/shared/app-path.ts
 packages/shared/license-search.ts
 packages/shared/package.json
 packages/shared/site.ts
 packages/shared/tenant.ts
+packages/wordpress-sdk/README.md
+packages/wordpress-sdk/composer.json
+packages/wordpress-sdk/src/AdminSettings.php
+packages/wordpress-sdk/src/ApiException.php
+packages/wordpress-sdk/src/Client.php
+packages/wordpress-sdk/src/Updater.php
+packages/wordpress-sdk/tests/ClientTest.php
 pnpm-lock.yaml
 pnpm-workspace.yaml
 scripts/build-hosted-web.ts
@@ -130,6 +142,10 @@ scripts/wordpress-local-mu.php
 scripts/wordpress-publish.mjs
 scripts/wordpress-run.mjs
 src/account-management.ts
+src/activation-pairings-api.ts
+src/activation-pairings.ts
+src/affiliates-api.ts
+src/affiliates.ts
 src/agent-export.ts
 src/agent-operations.ts
 src/agent-session.ts
@@ -154,6 +170,7 @@ src/crypto.ts
 src/db.ts
 src/email-layout.ts
 src/email.ts
+src/entitlements.ts
 src/errors.ts
 src/framework-api.ts
 src/frameworks.ts
@@ -189,6 +206,7 @@ src/migrations/021_auth_capabilities.ts
 src/migrations/022_plan_catalog_fields.ts
 src/migrations/023_licensing_commerce_growth.ts
 src/migrations/024_bundle_offers.ts
+src/migrations/025_platform_evolution.ts
 src/oidc-api.ts
 src/oidc-client.ts
 src/oidc-publishing.ts
@@ -207,6 +225,7 @@ src/privacy-attribution.ts
 src/publication-policy.ts
 src/queue.ts
 src/read-cache.ts
+src/release-channels.ts
 src/releases.ts
 src/sandbox-api.ts
 src/sandboxes.ts
@@ -219,6 +238,8 @@ src/stripe-worker.ts
 src/stripe.ts
 src/strong-auth.ts
 src/strong-schema.ts
+src/teams-api.ts
+src/teams.ts
 src/tenant-api.ts
 src/tenants.ts
 src/transactional-email.ts
@@ -228,6 +249,7 @@ src/worker-continuation.ts
 tests/JetBrainsScopeTest.java
 tests/accounts-management.test.ts
 tests/adapter-templates.test.ts
+tests/affiliates.test.ts
 tests/agent-coverage.test.ts
 tests/agent-growth-coverage.test.ts
 tests/agent-interfaces-integration.test.ts
@@ -278,6 +300,7 @@ tests/crypto.test.ts
 tests/database.test.ts
 tests/deployment-modes.test.ts
 tests/distribution.test.ts
+tests/entitlements-and-pairings.test.ts
 tests/features-api.test.ts
 tests/features-ui.test.ts
 tests/framework-api.test.ts
@@ -319,6 +342,7 @@ tests/outbound-security.test.ts
 tests/outbound-transport.test.ts
 tests/passkey-login.test.ts
 tests/platform-billing.test.ts
+tests/platform-evolution-e2e.test.ts
 tests/platform-queue.test.ts
 tests/platform-worker-continuation.test.ts
 tests/portability-transfer.test.ts
@@ -327,6 +351,7 @@ tests/privacy-worker-limits.test.ts
 tests/promotions-checkout.test.ts
 tests/publication.test.ts
 tests/read-cache.test.ts
+tests/release-channels.test.ts
 tests/releases.test.ts
 tests/review-billing.test.ts
 tests/s3-integration.test.ts
@@ -335,6 +360,7 @@ tests/saas-billing-review.test.ts
 tests/saas-publication-coverage.test.ts
 tests/saas-stripe.test.ts
 tests/sandboxes.test.ts
+tests/sdk-package.test.mjs
 tests/security-review.test.ts
 tests/seller-auth.test.ts
 tests/seller-ui.test.ts
@@ -353,6 +379,7 @@ tests/stripe-elements.test.ts
 tests/stripe-optional.test.ts
 tests/stripe.test.ts
 tests/strong-auth.test.ts
+tests/teams.test.ts
 tests/tenant-business.test.ts
 tests/tenant-publication.test.ts
 tests/tenant-schema.test.ts

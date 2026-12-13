@@ -47,7 +47,7 @@ interface Info {
 interface Seller {
   user: { id: string; email: string };
   csrfToken: string;
-  tenants: Tenant[];
+  tenants: (Tenant & { role?: string })[];
 }
 interface SellerProduct extends FrameworkProduct {
   id: string;
@@ -422,6 +422,7 @@ export function mountSellerApp(
           error = ref(""),
           notice = ref(""),
           token = ref<string | null>(null),
+          teamInvite = ref(""),
           secret = ref("");
         const setupProduct = ref("");
         const signInRecipient = ref("");
@@ -665,6 +666,17 @@ export function mountSellerApp(
             busy.value = false;
           }
         };
+        const isOwner = computed(() => {
+          const workspace = seller.value!.tenants.find((item) => item.slug === selected.value)!;
+          // Older servers only returned owned workspaces and omitted the role.
+          return workspace.role === undefined || workspace.role === "owner";
+        });
+        const visiblePages = computed(() =>
+          sellerPages.filter((page) =>
+            (hosted.value || page.id !== "workspaces") &&
+            (isOwner.value || !["keys", "commerce", "sandbox"].includes(page.id)),
+          ),
+        );
         const dashboard = async () => {
           if (draftWorkspace !== selected.value) resetDrafts();
           panelProof.value = null;
@@ -700,7 +712,7 @@ export function mountSellerApp(
                         : failure,
                   };
                 }),
-              api.get<{ keys: Key[] }>("/keys"),
+              isOwner.value ? api.get<{ keys: Key[] }>("/keys") : { keys: [] },
             ]);
             if (priceData.warning && data.billingAvailable !== false)
               reportError(priceData.warning);
@@ -722,7 +734,7 @@ export function mountSellerApp(
               fields.value["complimentary-product"] =
                 data.products[0]?.id || "";
           } catch (failure) {
-            if (!(failure instanceof ApiError) || failure.status !== 403)
+            if (!(failure instanceof ApiError) || failure.status !== 403 || !isOwner.value)
               throw failure;
             keys.value = (await api.get<{ keys: Key[] }>("/keys")).keys;
             recovery.value = true;
@@ -788,7 +800,7 @@ export function mountSellerApp(
               ),
           ]);
         };
-        const refreshWorkspaces = async (message: string) => {
+        const refreshWorkspaces = async (message: string, joinedId?: string) => {
           const ownerId = seller.value!.user.id;
           const value = await platform.get<Seller>("/me");
           if (
@@ -798,6 +810,10 @@ export function mountSellerApp(
           )
             return;
           seller.value.tenants = value.tenants;
+          if (joinedId) {
+            activePage.value = "overview";
+            selected.value = value.tenants.find((item) => item.id === joinedId)?.slug || "";
+          }
           const current = value.tenants.find(
             (item) => item.slug === selected.value,
           );
@@ -812,6 +828,14 @@ export function mountSellerApp(
         };
         const readToken = () => {
           const fragment = new URLSearchParams(window.location.hash.slice(1));
+          if (fragment.has("team-invite")) {
+            const invitations = fragment.getAll("team-invite");
+            window.history.replaceState(null, "", window.location.pathname + window.location.search);
+            teamInvite.value = "";
+            if (invitations.length === 1 && /^[A-Za-z0-9_-]{43}$/.test(invitations[0]!))
+              teamInvite.value = invitations[0]!;
+            else error.value = "This invitation link is invalid. Ask for a new invitation.";
+          }
           if (fragment.has("account-verification")) {
             panelProof.value = null;
             // Remount an open panel so it drops any earlier, now-superseded proof.
@@ -876,10 +900,8 @@ export function mountSellerApp(
             maxUpload.value = info.maxUploadBytes;
             maxNativeUpload.value = info.maxNativeUploadBytes ?? 104857600;
             await session();
-            if (seller.value) {
-              notice.value = linkNotice;
-              if (linkError) error.value = linkError;
-            }
+            if (seller.value) notice.value = linkNotice;
+            if (linkError) error.value = linkError;
           }).finally(() => {
             loading.value = false;
           });
@@ -4111,6 +4133,23 @@ export function mountSellerApp(
               notice.value &&
                 h("p", { role: "status", class: "notice" }, notice.value),
               busy.value && h("p", { role: "status" }, "Working…"),
+              !loading.value && teamInvite.value &&
+                section("Workspace invitation", [
+                  h("p", seller.value
+                    ? `Join the workspace as ${seller.value.user.email}?`
+                    : "Sign in with the invited email address. If sign-in opens a new tab, reopen your invitation there."),
+                  h("div", { class: "button-row" }, [
+                    seller.value && btn("Accept invitation", () =>
+                      void run(async () => {
+                        const invite = await platform.post<{ tenantId: string }>(
+                          "/invitations/accept", { token: teamInvite.value },
+                        );
+                        teamInvite.value = "";
+                        await refreshWorkspaces("Invitation accepted.", invite.tenantId);
+                      }), busy.value),
+                    btn("Dismiss invitation", () => { teamInvite.value = ""; }, busy.value),
+                  ]),
+                ]),
               !loading.value &&
                 !seller.value &&
                 token.value !== null &&
@@ -4283,12 +4322,7 @@ export function mountSellerApp(
                                             ).value as SellerPage;
                                           },
                                         },
-                                        sellerPages
-                                          .filter(
-                                            (page) =>
-                                              hosted.value ||
-                                              page.id !== "workspaces",
-                                          )
+                                        visiblePages.value
                                           .map((page) =>
                                             h(
                                               "option",
@@ -4310,12 +4344,10 @@ export function mountSellerApp(
                                     ...sellerPageGroups.map((group) =>
                                       h("div", { class: "seller-nav-group" }, [
                                         h("p", group.label),
-                                        ...sellerPages
+                                        ...visiblePages.value
                                           .filter(
                                             (page) =>
-                                              group.pages.includes(page.id) &&
-                                              (hosted.value ||
-                                                page.id !== "workspaces"),
+                                              group.pages.includes(page.id),
                                           )
                                           .map(sellerNavItem),
                                       ]),

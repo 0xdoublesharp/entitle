@@ -68,6 +68,13 @@ const historyTables = [
   "operation_notifications",
   "account_closures",
   "account_privacy_receipts",
+  "release_install_reports",
+  "affiliates",
+  "affiliate_codes",
+  "affiliate_commissions",
+  "seller_invitations",
+  "activation_pairings",
+  "integration_telemetry",
 ];
 const baselineAlertIds = [
   "queue_failed",
@@ -162,10 +169,10 @@ export class Tenants {
       )
       .where({
         "seller_memberships.user_id": userId,
-        "seller_memberships.role": "owner",
       })
       .select(
         "tenants.*",
+        "seller_memberships.role as role",
         "parent.archived_at as parent_archived_at",
         "parent.slug as sandbox_parent_slug",
       )

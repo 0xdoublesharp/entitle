@@ -117,6 +117,11 @@ mode-specific setup and database safety checks.
 
 ## Platform identity
 
+Signed-in sellers receive their membership role on each workspace returned by
+`GET /api/v1/platform/me`. Workspace invitations open the seller dashboard.
+Sign in with the invited address and choose **Accept invitation** to join.
+The dashboard sends the invitation token to `POST /api/v1/platform/invitations/accept`.
+
 Prefix `/api/v1/platform`:
 
 GET /info includes deploymentMode and applicationFeePercent. In standalone,
@@ -152,6 +157,14 @@ Authenticated browser mutations require an exact `Origin: PUBLIC_ORIGIN` and `X-
 
 ## Tenant buyer / software API
 
+For keyless activation, start a pairing with `POST /activations/pair/start`.
+Show the returned `verificationUrl` and `userCode` to the buyer. Keep the
+`deviceCode` in your app. The buyer signs in, enters the code under
+**Connect a device or site**, reviews the request and approves a license or
+denies the connection. Poll `POST /activations/pair/exchange` with the
+device code and the PKCE verifier when a challenge was supplied. See the
+[Node SDK example](../packages/sdk/README.md) for the full flow.
+
 Prefix `/api/v1/tenants/:tenant`:
 
 | Method   | Route                                            | Input / behavior                                                                                                                      |
@@ -161,8 +174,10 @@ Prefix `/api/v1/tenants/:tenant`:
 | POST     | /bundle-offers/:id/checkout                      | `{revision,requestId,productIds,email,uiMode?}`. Starts fixed-price checkout for selected bundle products. |
 | POST     | /activate                                        | `{key,installationId,siteUrl?,installationLabel?,product}`; stable installation ID, transactional allowance, retry returns same token |
 | GET      | /activation                                      | Installation bearer token; current entitlement and billing status                                                                     |
+| PATCH    | /activation/channel                              | Installation bearer token and `{channel,currentVersion?}` to save a release channel                                                    |
 | POST     | /deactivate                                      | Installation bearer token, `{}`                                                                                                       |
 | GET      | /updates/:product                                | Installation bearer; WordPress metadata or 204; stable credential-free package URL                                                    |
+| POST     | /updates/report                                  | Installation bearer token and `{releaseId,status,fromVersion?,errorCode?}`. Use `succeeded` or `failed` for the install result. |
 | GET      | /packages/:releaseId                             | Installation bearer; rechecks entitlement, token, product and withdrawal; verified ZIP bytes                                          |
 | POST     | /auth/request                                    | `{email}`; same-origin, generic response and per-address suppression                                                                  |
 | POST     | /auth/consume                                    | `{token}`; same-origin, expiring single-use login; tenant buyer cookie                                                                |
@@ -207,7 +222,11 @@ installations.
 
 A seller's independent website can proxy guest checkout and render its own Elements form if it relays the issuing browser's HttpOnly checkout cookie, including on a provider error response. That claim allows retries only for its unpaid, unlicensed customer; it is not a buyer session. Existing customers must sign in through the hosted buyer flow or a complete same-origin session proxy. No general cross-domain authentication bridge is included. Customer-session cross-origin CORS is intentionally disabled. Never put tenant automation keys into browsers or plugin ZIPs. The server controls the return URL.
 
-Update metadata returns `{name,slug,version,download_url,requires,requires_php,min_free,tested,sections:{changelog},sha256}`. Package URLs never expire merely because cached metadata is old. Current expiry, revocation, suspension or withdrawal can still deny a cached offer. Authenticate only the exact configured tenant package path, reject redirects, and verify SHA-256. Status must never gate installed plugin features.
+WordPress update metadata returns `{release_id,channel,name,slug,version,download_url,requires,requires_php,min_free,tested,sections:{changelog},sha256}`. Generic update feeds include `releaseId` and `channel`. Use the release ID from the offer when reporting the installation result.
+
+For each release, Entitle counts the latest result from each installation. When five distinct installations have reported, Entitle pauses the rollout if at least half failed, even if the fifth installation succeeded. Subsequent failures trigger another check. A successful install alone won't pause a rollout that a seller has resumed.
+
+Package URLs never expire merely because cached metadata is old. Download requests recheck the license, release availability and staged rollout for the installation. Pausing a release stops downloads from saved links too. Manual buyer downloads require a 100% rollout, and free signup downloads use fully rolled out mainline releases. Authenticate only the exact configured tenant package path, reject redirects, and verify SHA-256. Status must never gate installed plugin features.
 
 Framework feeds and package URLs are stable and contain no token. Native downloads support GET/HEAD, `Accept-Ranges: bytes`, a single byte range (206), and invalid-range responses (416). A cached offer does not grant future entitlement. An uncached request verifies the complete stored artifact into a bounded private disk cache before returning any bytes, even for a range. Cache hits reuse verified files, including leased entries after TTL expiry when their identity still matches. Every request rechecks access and withdrawal; native S3 range reads are deferred. A busy response returns ordinary JSON without attachment/checksum/range headers. Response/download metrics count completed served transfers and actual response bytes, including partial responses, rather than installed copies. Storage-read counters reflect full verification reads, not every cache hit. Joomla's public details document contains only the product identity, immutable version/notes/checksum and protected package URL; discovery and all package downloads still require the activation bearer. Withdrawal removes the details document too.
 
@@ -250,6 +269,7 @@ Prefix `/api/v1/tenants/:tenant/seller`. Interactive owners use seller sessions 
 | GET    | /bundle-offers              | `read`. List offers and collections for the workspace. |
 | POST   | /bundle-offers              | `catalog:write`. Create or revise a bundle offer. |
 | POST   | /bundle-collections         | `catalog:write`. Create or revise an eligible product collection. |
+| GET    | /releases/adoption          | `read`. Installation counts by channel and version, plus per-release outcomes and failure rates. Optionally filter by `productId`. |
 | POST   | /releases/:product/:version | releases:write; WordPress raw ZIP and base64url JSON `X-Release-Metadata`                                     |
 | POST   | /assets/:product/:version   | releases:write; native raw bytes and base64url JSON `X-Release-Metadata`                                      |
 | POST   | /releases/:id/withdraw      | releases:write; `{}`; retains private artifact                                                                |

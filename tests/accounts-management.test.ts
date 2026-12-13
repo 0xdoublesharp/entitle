@@ -35,7 +35,9 @@ import { up, down } from "../src/migrations/009_accounts.ts";
 import { up as complimentarySchema } from "../src/migrations/014_complimentary_licenses.ts";
 import { up as continuationSchema } from "../src/migrations/016_worker_continuations.ts";
 import { up as lifetimeSchema } from "../src/migrations/023_licensing_commerce_growth.ts";
+import { up as oidcSchema } from "../src/migrations/019_oidc_publishing.ts";
 import { up as bundleSchema } from "../src/migrations/024_bundle_offers.ts";
+import { up as evolutionSchema } from "../src/migrations/025_platform_evolution.ts";
 
 async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
   await db.migrate.latest({
@@ -55,7 +57,9 @@ async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
     },
   });
   await complimentarySchema(db);
+  await oidcSchema(db);
   await bundleSchema(db);
+  await evolutionSchema(db);
 }
 
 const closureApproval = {

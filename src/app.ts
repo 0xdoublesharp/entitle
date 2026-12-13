@@ -80,6 +80,9 @@ import { site } from "./site.ts";
 import { registerOidcRoutes } from "./oidc-api.ts";
 import { AuthRecovery, authRecoveryRoutes } from "./auth-recovery.ts";
 import { StrongAuth, strongAuthRoutes, passkeyLoginRoutes } from "./strong-auth.ts";
+import { Teams } from "./teams.ts";
+import { teamPlatformRoutes } from "./teams-api.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
 const empty = z.object({}).strict();
 export interface AppOptions {
   oidcFetch?: typeof fetch;
@@ -773,7 +776,9 @@ export async function buildApp(
   });
   const credentialRoutes = new Set([
     "/api/v1/tenants/:tenant/activation",
+    "/api/v1/tenants/:tenant/activation/channel",
     "/api/v1/tenants/:tenant/deactivate",
+    "/api/v1/tenants/:tenant/updates/report",
     "/api/v1/tenants/:tenant/updates/:product",
     "/api/v1/tenants/:tenant/packages/:id",
     "/api/v1/tenants/:tenant/updates/joomla/:product.xml",
@@ -925,13 +930,26 @@ export async function buildApp(
       !req.raw.aborted &&
       (reply.statusCode === 200 || reply.statusCode === 206)
     ) {
-      const write = recordDownload(
-        db,
-        receipt.tenantId,
-        receipt.releaseId,
-        Date.now(),
-        receipt.bytes(),
-      ).catch(() => {
+      const write = (async () => {
+        await recordDownload(
+          db,
+          receipt.tenantId,
+          receipt.releaseId,
+          Date.now(),
+          receipt.bytes(),
+        );
+        const rel = await db("releases")
+          .where({ tenant_id: receipt.tenantId, id: receipt.releaseId })
+          .first("product_id");
+        if (rel) {
+          await recordIntegrationSignal(
+            db,
+            receipt.tenantId,
+            rel.product_id,
+            "download",
+          );
+        }
+      })().catch(() => {
         req.log.warn(
           { code: "download_metric_failed" },
           "Download metric could not be recorded",
@@ -959,6 +977,11 @@ export async function buildApp(
     }
     return { ok: true };
   });
+  await teamPlatformRoutes(
+    app,
+    new Teams(db, config.secret, config.origin, Date.now, config.appBasePath),
+    (req, mutation) => platformAuth.seller(req, mutation),
+  );
   await app.register(
     async (api) => {
       api.get("/info", async () => ({

@@ -143,6 +143,7 @@ export interface Installation {
 }
 export interface Release {
   assets?: ReleaseAsset[];
+  channel?: string;
   id: string;
   version: string;
   changelog: string;
