@@ -5244,14 +5244,28 @@ td button {
   margin-top: 14px;
   gap: 10px 12px;
 }
+.account-pairing,
 .account-privacy {
   margin: 8px 0 20px;
 }
+.account-pairing > summary,
 .account-privacy > summary {
   padding: 6px 0;
   color: var(--forest);
   font-weight: 600;
   cursor: pointer;
+}
+.account-pairing > form,
+.account-pairing > div {
+  display: grid;
+  gap: 12px;
+  max-width: 38rem;
+  padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+.account-pairing button {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .site-footer-links {
   display: inline-flex;

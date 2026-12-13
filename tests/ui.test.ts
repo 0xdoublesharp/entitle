@@ -221,6 +221,67 @@ after(async () => {
   await dom.happyDOM.close();
 });
 
+test("buyer pairing reviews a request and approves only a matching active license", async () => {
+  const base = "/account/pairings/ABCD-2345";
+  await mount((fixture) => {
+    fixture.currentAccount = account([
+      license(),
+      license({ id: "other", product_id: "another", plan_name: "Other product" }),
+      license({ id: "expired", entitled: false, plan_name: "Expired plan" }),
+    ]);
+    fixture.on("GET", base, () => Response.json({
+      productId: "product-1", productName: "Example plugin",
+      installationId: "device-1", userCode: "ABCD-2345",
+      installationLabel: "Home site", siteUrl: "https://home.example",
+    }));
+    fixture.on("POST", base + "/approve", () => Response.json({ ok: true }));
+  }, "#pair");
+  await flush();
+  assert.ok(find<HTMLDetailsElement>("#pair").open);
+  await input("#pair-code", "abcd 2345");
+  await click("Review connection");
+  const review = find("#pair").textContent!;
+  assert.match(review, /Home site/);
+  assert.match(review, /https:\/\/home.example/);
+  assert.doesNotMatch(review, /Other product|Expired plan/);
+  assert.equal(server.calls(base + "/approve").length, 0);
+  await click("Approve Annual one (license-one)");
+  const [approval] = server.calls(base + "/approve");
+  assert.deepEqual(approval!.body, { licenseId: "license-one" });
+  assert.equal(approval!.headers.get("x-csrf-token"), "csrf-from-session");
+  assert.match(text(), /Connection approved/);
+  assert.equal(find<HTMLInputElement>("#pair-code").value, "");
+});
+
+test("buyer pairing handles sign-in, code correction and denial without a license", async () => {
+  await mount(undefined, "#pair");
+  await flush();
+  assert.match(text(), /sign in to connect/i);
+  await mount((fixture) => {
+    fixture.currentAccount = account([]);
+    fixture.on("GET", "/account/pairings/ABCD-2345", () => Response.json({
+      productId: "product-1", productName: "Example plugin",
+      installationId: "device-1", userCode: "ABCD-2345",
+      installationLabel: null, siteUrl: null,
+    }));
+    fixture.on("POST", "/account/pairings/ABCD-2345/deny", () => Response.json({ ok: true }));
+  });
+  await flush();
+  await input("#pair-code", "A");
+  assert.ok(findButton("Review connection").disabled);
+  await submit("#pair form");
+  assert.ok(!server.requests.some((r) => r.path.startsWith("/account/pairings/")));
+  for (const code of ["abcd2345", "ABCD-2345"]) {
+    await input("#pair-code", code);
+    await click("Review connection");
+    assert.match(find("#pair").textContent!, /device-1/);
+    assert.match(text(), /No active license/);
+    await click(code === "abcd2345" ? "Enter another code" : "Deny connection");
+  }
+  assert.deepEqual(server.calls("/account/pairings/ABCD-2345/deny")[0]!.body, {});
+  assert.match(text(), /Connection denied/);
+});
+
 test("complimentary customer licenses show expiry without offering unavailable billing", async () => {
   await mount((fixture) => {
     fixture.currentAccount = {

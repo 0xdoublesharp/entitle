@@ -152,6 +152,14 @@ Authenticated browser mutations require an exact `Origin: PUBLIC_ORIGIN` and `X-
 
 ## Tenant buyer / software API
 
+For keyless activation, start a pairing with `POST /activations/pair/start`.
+Show the returned `verificationUrl` and `userCode` to the buyer. Keep the
+`deviceCode` in your app. The buyer signs in, enters the code under
+**Connect a device or site**, reviews the request and approves a license or
+denies the connection. Poll `POST /activations/pair/exchange` with the
+device code and the PKCE verifier when a challenge was supplied. See the
+[Node SDK example](../packages/sdk/README.md) for the full flow.
+
 Prefix `/api/v1/tenants/:tenant`:
 
 | Method   | Route                                            | Input / behavior                                                                                                                      |

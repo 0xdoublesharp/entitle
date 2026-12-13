@@ -130,6 +130,8 @@ scripts/wordpress-local-mu.php
 scripts/wordpress-publish.mjs
 scripts/wordpress-run.mjs
 src/account-management.ts
+src/activation-pairings-api.ts
+src/activation-pairings.ts
 src/agent-export.ts
 src/agent-operations.ts
 src/agent-session.ts
@@ -154,6 +156,7 @@ src/crypto.ts
 src/db.ts
 src/email-layout.ts
 src/email.ts
+src/entitlements.ts
 src/errors.ts
 src/framework-api.ts
 src/frameworks.ts
@@ -279,6 +282,7 @@ tests/crypto.test.ts
 tests/database.test.ts
 tests/deployment-modes.test.ts
 tests/distribution.test.ts
+tests/entitlements-and-pairings.test.ts
 tests/features-api.test.ts
 tests/features-ui.test.ts
 tests/framework-api.test.ts

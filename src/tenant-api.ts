@@ -15,6 +15,12 @@ import { Auth, bearer } from "./auth.ts";
 import { AppError, check } from "./errors.ts";
 import { publicBundleOffers } from "./bundle-offers.ts";
 import { bundleCheckoutInput } from "./bundle-orders.ts";
+import { buildSignedEntitlement } from "./entitlements.ts";
+import { recordIntegrationSignal } from "./activation-pairings.ts";
+import {
+  activationPairingBuyerRoutes,
+  activationPairingPublicRoutes,
+} from "./activation-pairings-api.ts";
 
 export interface TenantServices {
   reads: ReadCache;
@@ -75,6 +81,8 @@ export async function buyerRoutes(
   ) => void,
 ) {
   await freeLicenseRoutes(api, context, successfulDownload, reserveDownload);
+  await activationPairingPublicRoutes(api, context);
+  await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
     const { db, tenant, config } = context(req);
     const products = await db("products")
@@ -191,17 +199,62 @@ export async function buyerRoutes(
       })
       .strict()
       .parse(req.body);
-    return context(req).licensing.activate(
+    const { db, tenant, config, licensing } = context(req);
+    const activated = await licensing.activate(
       b.key,
       b.installationId,
       b.siteUrl,
       b.product,
       b.installationLabel,
     );
+    const license = (await db<License>("licenses")
+      .where({ tenant_id: tenant.id, id: activated.licenseId })
+      .first())!;
+    const effective = await licensing.effective(license);
+    await recordIntegrationSignal(
+      db,
+      tenant.id,
+      effective.product_id,
+      "activation",
+    );
+    const signed = await buildSignedEntitlement(
+      db,
+      tenant,
+      config.secret,
+      effective,
+      b.product,
+      activated.installationId,
+    );
+    return {
+      ...activated,
+      features: signed.payload.features,
+      entitlementProof: signed.proof,
+    };
   });
-  api.get("/activation", { config: apiLimit(60) }, async (req) =>
-    context(req).licensing.status(bearer(req)),
-  );
+  api.get("/activation", { config: apiLimit(60) }, async (req) => {
+    const { db, tenant, config, licensing } = context(req);
+    const token = bearer(req);
+    const { license, installation } = await licensing.resolve(token);
+    const status = await licensing.status(token);
+    const product = (await db("products")
+      .where({ tenant_id: tenant.id, id: license.product_id })
+      .first("slug"))!;
+    const signed = await buildSignedEntitlement(
+      db,
+      tenant,
+      config.secret,
+      license,
+      product.slug,
+      installation.installation_id,
+    );
+    return {
+      ...status,
+      channel: installation.channel!,
+      currentVersion: installation.current_version ?? null,
+      features: signed.payload.features,
+      entitlementProof: signed.proof,
+    };
+  });
   api.post("/deactivate", { config: apiLimit(30) }, async (req) => {
     empty.parse(req.body);
     await context(req).licensing.deactivate(bearer(req));

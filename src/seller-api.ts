@@ -32,6 +32,7 @@ import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
 import { isSupportedPlanPrice, promotionCoupon } from "./stripe.ts";
 import { bundleSellerRoutes } from "./bundle-offer-api.ts";
+import { activationPairingSellerRoutes } from "./activation-pairings-api.ts";
 const slug = z
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
@@ -236,6 +237,7 @@ export async function sellerRoutes(
     });
   }
   await bundleSellerRoutes(app, context, audit);
+  await activationPairingSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
     const { db, tenant, config } = context(req);
     const products = await db("products").where({ tenant_id: tenant.id });
