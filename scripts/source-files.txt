@@ -104,6 +104,13 @@ packages/shared/license-search.ts
 packages/shared/package.json
 packages/shared/site.ts
 packages/shared/tenant.ts
+packages/wordpress-sdk/README.md
+packages/wordpress-sdk/composer.json
+packages/wordpress-sdk/src/AdminSettings.php
+packages/wordpress-sdk/src/ApiException.php
+packages/wordpress-sdk/src/Client.php
+packages/wordpress-sdk/src/Updater.php
+packages/wordpress-sdk/tests/ClientTest.php
 pnpm-lock.yaml
 pnpm-workspace.yaml
 scripts/build-hosted-web.ts

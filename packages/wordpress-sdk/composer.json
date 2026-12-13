@@ -1,0 +1,21 @@
+{
+  "name": "doublesharp/entitle-wordpress",
+  "description": "Official WordPress and PHP SDK for Entitle licensing, release channels, keyless browser pairing, SHA-256 verified updates, and offline Ed25519 entitlement proofs.",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.1",
+    "ext-json": "*",
+    "ext-sodium": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Doublesharp\\Entitle\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Doublesharp\\Entitle\\Tests\\": "tests/"
+    }
+  }
+}
