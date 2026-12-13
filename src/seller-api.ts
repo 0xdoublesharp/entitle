@@ -32,6 +32,7 @@ import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
 import { isSupportedPlanPrice, promotionCoupon } from "./stripe.ts";
 import { bundleSellerRoutes } from "./bundle-offer-api.ts";
+import { teamSellerRoutes } from "./teams-api.ts";
 import { activationPairingSellerRoutes } from "./activation-pairings-api.ts";
 const slug = z
     .string()
@@ -126,30 +127,42 @@ export async function sellerRoutes(
     );
     const mutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
     const bundleCatalogMutation = route.endsWith("/bundle-offers") || route.endsWith("/bundle-collections");
-    const interactive =
+    const ownerInteractive =
       route.includes("/keys") ||
       route.includes("/stripe/") ||
       route.includes("/platform/") ||
       route.includes("/commerce/") ||
       route.includes("/sandbox");
-    const scope =
-      route.includes("/operations/") ||
-      route.includes("/webhooks") ||
-      route.includes("/webhook-deliveries/")
-        ? mutation
-          ? "operations:write"
-          : "read"
-        : !mutation
-          ? route.endsWith("/licenses/export")
-            ? "data:export"
+    const teamRoute = route.includes("/team");
+    const interactive = ownerInteractive || teamRoute;
+    const scope = ownerInteractive
+      ? "owner:only"
+      : teamRoute
+        ? "read"
+        : route.includes("/operations/") ||
+            route.includes("/webhooks") ||
+            route.includes("/webhook-deliveries/")
+          ? mutation
+            ? "operations:write"
             : "read"
-          : route.endsWith("/products") || route.includes("/plans/") || bundleCatalogMutation
-            ? "catalog:write"
-            : route.includes("/releases/") || route.includes("/assets/")
-              ? "releases:write"
-              : route.includes("/licenses/") || route.includes("/local/")
-                ? "licenses:write"
-                : "billing:reconcile";
+          : !mutation
+            ? route.endsWith("/licenses/export") ||
+              route.endsWith("/affiliate-commissions/export")
+              ? "data:export"
+              : "read"
+            : route.endsWith("/products") ||
+                route.includes("/plans/") ||
+                bundleCatalogMutation ||
+                route.includes("/affiliates") ||
+                route.includes("/affiliate-codes")
+              ? "catalog:write"
+              : route.includes("/releases/") ||
+                  route.includes("/assets/") ||
+                  route.includes("/channels/")
+                ? "releases:write"
+                : route.includes("/licenses/") || route.includes("/local/")
+                  ? "licenses:write"
+                  : "billing:reconcile";
     await auth.tenant(req, s.tenant.slug, mutation, !interactive, scope);
     if (
       !route.includes("/platform/") &&
@@ -237,6 +250,7 @@ export async function sellerRoutes(
     });
   }
   await bundleSellerRoutes(app, context, audit);
+  await teamSellerRoutes(app, context, auth);
   await activationPairingSellerRoutes(app, context, audit);
   app.get("/overview", async (req) => {
     const { db, tenant, config } = context(req);

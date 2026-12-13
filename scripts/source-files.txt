@@ -223,6 +223,8 @@ src/stripe-worker.ts
 src/stripe.ts
 src/strong-auth.ts
 src/strong-schema.ts
+src/teams-api.ts
+src/teams.ts
 src/tenant-api.ts
 src/tenants.ts
 src/transactional-email.ts
@@ -358,6 +360,7 @@ tests/stripe-elements.test.ts
 tests/stripe-optional.test.ts
 tests/stripe.test.ts
 tests/strong-auth.test.ts
+tests/teams.test.ts
 tests/tenant-business.test.ts
 tests/tenant-publication.test.ts
 tests/tenant-schema.test.ts

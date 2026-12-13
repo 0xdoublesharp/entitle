@@ -286,6 +286,63 @@ async function mount(path = "/seller", configure?: () => void) {
       : ui.mountSiteApp("#app", fetcher);
   await flush();
 }
+test("team invitation needs confirmation and opens the newly joined workspace", async () => {
+  const token = "a".repeat(43);
+  const path = "/api/v1/platform/invitations/accept";
+  await mount("/seller?tenant=alpha#team-invite=" + token, () => {
+    routes.set("POST " + path, () => {
+      tenants = [tenant, { ...tenant, id: "joined", slug: "beta" }];
+      return Response.json({ tenantId: "joined", role: "viewer" });
+    });
+  });
+  assert.equal(dom.location.hash, "");
+  assert.equal(dom.location.search, "?tenant=alpha");
+  assert.ok(!text().includes(token));
+  assert.ok(!calls.some((call) => call.path === path));
+  await click("Accept invitation");
+  const accepted = calls.find((call) => call.path === path)!;
+  assert.deepEqual(accepted.body, { token });
+  assert.equal(new Headers(accepted.init.headers).get("x-csrf-token"), "seller-csrf");
+  assert.ok(calls.some((call) => call.path.endsWith("/beta/seller/overview")));
+  assert.match(text(), /Invitation accepted/);
+  assert.doesNotMatch(text(), /Accept invitation/);
+});
+
+test("team invitation can be opened signed out, dismissed or rejected as malformed", async () => {
+  await mount("/seller#team-invite=" + "b".repeat(43), () => { signed = false; });
+  assert.match(text(), /invited email address/);
+  assert.doesNotMatch(text(), /Accept invitation/);
+  await click("Dismiss invitation");
+  assert.doesNotMatch(text(), /invited email address/);
+  for (const hash of ["team-invite=", "team-invite=bad", "team-invite=a&team-invite=b"]) {
+    await mount("/seller#" + hash);
+    assert.equal(dom.location.hash, "");
+    assert.match(text(), /invitation link is invalid/);
+    assert.doesNotMatch(text(), /Accept invitation/);
+  }
+});
+
+test("team members can load the dashboard without an owner-only key request", async () => {
+  await mount("/seller", () => {
+    tenants = [{ ...tenant, role: "release_manager" } as Tenant];
+    routes.set("GET /api/v1/tenants/alpha/seller/keys", () => denied(403, "Owner only"));
+  });
+  assert.ok(!calls.some((call) => call.path.endsWith("/seller/keys")));
+  assert.ok(dom.document.querySelector(".seller-nav"));
+  assert.doesNotMatch(dom.document.querySelector(".seller-nav")!.textContent, /API keys/);
+});
+
+test("team invitation keeps a usable dashboard if the membership list has changed", async () => {
+  await mount("/seller#team-invite=" + "c".repeat(43), () => {
+    routes.set("POST /api/v1/platform/invitations/accept", () =>
+      Response.json({ tenantId: "removed", role: "viewer" }),
+    );
+  });
+  await click("Accept invitation");
+  assert.equal(el<HTMLSelectElement>("#tenant-select").value, "alpha");
+  assert.ok(dom.document.querySelector(".seller-nav"));
+});
+
 beforeEach(() => {
   dom.sessionStorage.clear();
   Object.defineProperty(globalThis, "PublicKeyCredential", { configurable: true, value: { parseRequestOptionsFromJSON: (value: unknown) => value } });
@@ -759,6 +816,16 @@ test("complimentary confirmation can be canceled and pending issuance blocks dup
       .disabled,
     false,
   );
+});
+test("standalone sign-in directs a signed-out seller to the configured owner mailbox", async () => {
+  await mount("/seller", () => {
+    signed = false;
+    routes.set("GET /api/v1/platform/info", () =>
+      Response.json({ deploymentMode: "standalone", maxUploadBytes: 26214400 }),
+    );
+  });
+  assert.match(text(), /configured owner email/);
+  assert.doesNotMatch(text(), /create an account/i);
 });
 test("standalone dashboard hides hosted controls and discloses zero application fees", async () => {
   await mount("/seller", () =>
@@ -3307,6 +3374,13 @@ for (const firstMailbox of ["current", "new"] as const) {
     assert.match(text(), /Sign in to sell/);
   });
 }
+test("a malformed email-change link opened on initial load keeps recovery guidance after session fetch", async () => {
+  await mount("/seller#account-email-change=&token=mailbox-secret");
+  assert.match(text(), /email.change link.*invalid/i);
+  assert.equal(dom.location.hash, "");
+  assert.doesNotMatch(text(), /mailbox-secret/);
+  assert.ok(calls.every((call) => !call.path.includes("mailbox-secret")));
+});
 test("email change rejects malformed fragments without leaking or replacing a retained mailbox proof", async () => {
   await mount("/seller#account-email-change=request-id&token=current-proof");
   await click("Use link from current mailbox");

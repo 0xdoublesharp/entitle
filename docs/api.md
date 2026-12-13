@@ -117,6 +117,11 @@ mode-specific setup and database safety checks.
 
 ## Platform identity
 
+Signed-in sellers receive their membership role on each workspace returned by
+`GET /api/v1/platform/me`. Workspace invitations open the seller dashboard.
+Sign in with the invited address and choose **Accept invitation** to join.
+The dashboard sends the invitation token to `POST /api/v1/platform/invitations/accept`.
+
 Prefix `/api/v1/platform`:
 
 GET /info includes deploymentMode and applicationFeePercent. In standalone,

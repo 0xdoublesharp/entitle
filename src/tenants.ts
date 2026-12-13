@@ -169,10 +169,10 @@ export class Tenants {
       )
       .where({
         "seller_memberships.user_id": userId,
-        "seller_memberships.role": "owner",
       })
       .select(
         "tenants.*",
+        "seller_memberships.role as role",
         "parent.archived_at as parent_archived_at",
         "parent.slug as sandbox_parent_slug",
       )

@@ -80,6 +80,8 @@ import { site } from "./site.ts";
 import { registerOidcRoutes } from "./oidc-api.ts";
 import { AuthRecovery, authRecoveryRoutes } from "./auth-recovery.ts";
 import { StrongAuth, strongAuthRoutes, passkeyLoginRoutes } from "./strong-auth.ts";
+import { Teams } from "./teams.ts";
+import { teamPlatformRoutes } from "./teams-api.ts";
 const empty = z.object({}).strict();
 export interface AppOptions {
   oidcFetch?: typeof fetch;
@@ -959,6 +961,11 @@ export async function buildApp(
     }
     return { ok: true };
   });
+  await teamPlatformRoutes(
+    app,
+    new Teams(db, config.secret, config.origin, Date.now, config.appBasePath),
+    (req, mutation) => platformAuth.seller(req, mutation),
+  );
   await app.register(
     async (api) => {
       api.get("/info", async () => ({
