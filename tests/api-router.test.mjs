@@ -31,7 +31,8 @@ test(
     const root = await mkdtemp(join(tmpdir(), "router-"));
     await chmod(root, 0o755);
     const suffix = `${process.pid}-${Date.now()}`;
-    const image = `entitle-router-test:${suffix}`,
+    const suppliedImage = process.env.ROUTER_CONTAINER_IMAGE;
+    const image = suppliedImage || `entitle-router-test:${suffix}`,
       network = `entitle-router-${suffix}`;
     const containers = [];
     const docker = (...args) => {
