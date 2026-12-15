@@ -87,7 +87,7 @@ async function fixture(t) {
 test("server build overlaps checks, publishes only a candidate, and promotion waits for all shards", () => {
   const build = job("server-build");
   assert.match(build, /needs: changes/);
-  assert.match(build, /github.event_name != 'pull_request'/);
+  assert.match(build, /needs\.changes\.outputs\.publish_images == 'true'/);
   assert.match(
     build,
     /build-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/,
@@ -139,7 +139,7 @@ test("frontend qualifies router changes before runtime qualification tags are pu
   assert.match(job("web-runtime"), /needs: \[changes, frontend\]/);
 });
 
-test("change detection forces all qualifying test/tooling changes, and PRs never contact registry", async (t) => {
+test("change detection qualifies tooling changes and only independent main builds probe the registry", async (t) => {
   const { root, executable } = await fixture(t);
   await writeFile(join(root, "input"), "same-image-input");
   await executable(
@@ -150,14 +150,16 @@ test("change detection forces all qualifying test/tooling changes, and PRs never
     "docker",
     'printf "%s\\n" "$*" >> "$CALLS"\nif [[ "$1" == login ]]; then cat >/dev/null; fi\n',
   );
-  const run = (file, event = "push", owner = "0xDoubleSharp") =>
+  const publish = job("changes").match(/PUBLISH_IMAGES: \$\{\{ (.*?) \}\}/)[1];
+  const publishes = new Function("github", `return ${publish}`);
+  const run = (file, event = "push", owner = "0xDoubleSharp", repository = "fork/entitle") =>
     spawnSync("bash", ["-c", script(job("changes"), "- id: changes")], {
       cwd: root,
       encoding: "utf8",
       env: {
         ...process.env,
         PATH: `${root}:${process.env.PATH}`,
-        GITHUB_EVENT_NAME: event,
+        PUBLISH_IMAGES: String(publishes({ event_name: event, repository })),
         GITHUB_REPOSITORY_OWNER: owner,
         GITHUB_ACTOR: "ci",
         BASE_SHA: "a".repeat(40),
@@ -202,6 +204,10 @@ test("change detection forces all qualifying test/tooling changes, and PRs never
     /server=false\nruntime=false/,
   );
   await writeFile(join(root, "calls"), "");
+  await writeFile(join(root, "output"), "");
+  assert.equal(run("docs/guide.md", "push", "0xDoubleSharp", "0xdoublesharp/entitle").status, 0);
+  assert.equal(await readFile(join(root, "calls"), "utf8"), "");
+  assert.match(await readFile(join(root, "output"), "utf8"), /server=true\nruntime=true\npublish_images=false/);
   await writeFile(join(root, "output"), "");
   assert.equal(run("docs/guide.md", "pull_request").status, 0);
   assert.equal(await readFile(join(root, "calls"), "utf8"), "");
@@ -276,7 +282,6 @@ test("promotion rejects failed matrix/build/check dependencies and permits only 
   const expression = job("server-image")
     .match(/if: >-\n([\s\S]*?)\n    runs-on:/)[1]
     .replace(/always\(\)/g, "true")
-    .replace(/github\.event_name/g, "event")
     .replace(
       /needs\.([a-z-]+)\.result/g,
       (_, name) => `needs["${name}"].result`,
@@ -285,16 +290,17 @@ test("promotion rejects failed matrix/build/check dependencies and permits only 
       /needs\.changes\.outputs\.server/g,
       "needs.changes.outputs.server",
     );
-  const eligible = new Function("needs", "event", `return ${expression}`);
+  const eligible = new Function("needs", `return ${expression}`);
   const baseline = () => ({
-    changes: { result: "success", outputs: { server: "true" } },
+    changes: { result: "success", outputs: { server: "true", publish_images: "true" } },
     "server-build": { result: "success" },
     "server-checks": { result: "success" },
     "server-tests": { result: "success" },
   });
-  assert.equal(eligible(baseline(), "push"), true);
-  assert.equal(eligible(baseline(), "workflow_dispatch"), true);
-  assert.equal(eligible(baseline(), "pull_request"), false);
+  assert.equal(eligible(baseline()), true);
+  const sourceOnly = baseline();
+  sourceOnly.changes.outputs.publish_images = "false";
+  assert.equal(eligible(sourceOnly), false);
   for (const name of [
     "changes",
     "server-build",
@@ -304,13 +310,13 @@ test("promotion rejects failed matrix/build/check dependencies and permits only 
     for (const result of ["failure", "cancelled", "skipped"]) {
       const needs = baseline();
       needs[name].result = result;
-      assert.equal(eligible(needs, "push"), false, `${name}: ${result}`);
+      assert.equal(eligible(needs), false, `${name}: ${result}`);
     }
   }
   const cached = baseline();
   cached.changes.outputs.server = "false";
   cached["server-checks"].result = cached["server-tests"].result = "skipped";
-  assert.equal(eligible(cached, "push"), true);
+  assert.equal(eligible(cached), true);
   cached["server-tests"].result = "failure";
-  assert.equal(eligible(cached, "push"), false);
+  assert.equal(eligible(cached), false);
 });
