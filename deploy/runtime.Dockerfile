@@ -1,6 +1,6 @@
 # Build from the repository root: docker build -f deploy/runtime.Dockerfile .
 # This stable runtime contains no application build or release-specific files.
-FROM ghcr.io/nginx/nginx-unprivileged:1.31.9-alpine@sha256:60214a103e6f38e953ff957f34b1f2e97a9db801ab2df3821da955d0fe6cadd6
+FROM ghcr.io/nginx/nginx-unprivileged:1.31.11-alpine@sha256:49e1d0154e09907c0042c8ac6c48b760c3f1a36d0859bbe29be7738134d794b8
 USER root
 RUN mkdir -p /runtime /cache /releases \
     && chown 101:101 /runtime /cache
