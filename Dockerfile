@@ -4,7 +4,7 @@ ADD --checksum=sha256:1de98ed2e9621113b0887b06322b461efb9df73d913fc1d151039b10b7
 FROM scratch AS pnpm-arm64
 ADD --checksum=sha256:e7ca24224eb626a032828ec584c67903ad2f389911b849d009ed70a19f70d8d3 https://registry.npmjs.org/@pnpm/exe.linux-arm64/-/exe.linux-arm64-12.14.0.tgz /pnpm.tgz
 FROM pnpm-${TARGETARCH} AS pnpm
-FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS build
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS build
 # Install the pinned native CLI directly; npm is not needed in the build stage.
 COPY --from=pnpm /pnpm.tgz /pnpm.tgz
 RUN tar -xzf /pnpm.tgz -C /usr/local/bin --strip-components=1 package/pnpm && rm /pnpm.tgz
@@ -22,7 +22,7 @@ ENV BUILD_DIR=/build
 RUN node scripts/build-server.ts
 RUN pnpm --filter @entitle/server deploy --legacy --prod /runtime
 
-FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f
 ENV NODE_ENV=production PORT=3211 WEB_DIR=/app/web DATA_DIR=/data SERVER_ROLE=all
 WORKDIR /app
 RUN mkdir -p /data && chown node:node /data
