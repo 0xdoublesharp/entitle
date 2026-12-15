@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 const entry = new URL("../deploy/api-router-entrypoint.sh", import.meta.url);
 test("router implementation is distributed with the immutable runtime", async () => {
@@ -27,7 +28,7 @@ test(
   "router cuts over real HTTP, rejects invalid state, and preserves the old route on failed readiness",
   { skip: process.env.API_ROUTER_SMOKE !== "1", timeout: 180000 },
   async (t) => {
-    const root = await mkdtemp("/Volumes/Scratch/entitle/tmp/router-");
+    const root = await mkdtemp(join(tmpdir(), "router-"));
     await chmod(root, 0o755);
     const suffix = `${process.pid}-${Date.now()}`;
     const image = `entitle-router-test:${suffix}`,
@@ -56,10 +57,11 @@ test(
       for (const name of containers.reverse())
         spawnSync("docker", ["rm", "-f", name]);
       spawnSync("docker", ["network", "rm", network]);
-      spawnSync("docker", ["image", "rm", image]);
+      if (!suppliedImage) spawnSync("docker", ["image", "rm", image]);
       await rm(root, { recursive: true, force: true });
     });
-    docker("build", "-f", "deploy/runtime.Dockerfile", "-t", image, ".");
+    if (!suppliedImage)
+      docker("build", "-f", "deploy/runtime.Dockerfile", "-t", image, ".");
     docker("network", "create", network);
     const writeSlot = async (slot) => {
       await writeFile(join(root, "active-slot.new"), `${slot}\n`, {
