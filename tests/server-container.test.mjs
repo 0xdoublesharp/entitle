@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, chmod, rm, readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 test(
   "compiled server roles verify PostgreSQL schema and stop cleanly",
@@ -14,7 +15,7 @@ test(
     const suffix = `${process.pid}-${Date.now()}`,
       network = `entitle-roles-${suffix}`,
       postgres = `entitle-pg-${suffix}`;
-    const root = await mkdtemp("/Volumes/Scratch/entitle/tmp/container-roles-");
+    const root = await mkdtemp(join(tmpdir(), "container-roles-"));
     await chmod(root, 0o777);
     const containers = [];
     const docker = (...args) => {
