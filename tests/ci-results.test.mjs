@@ -29,6 +29,14 @@ test("successful trusted runs and credential-free PRs pass", () => {
   assert.doesNotThrow(() => validateCiResults(pr(), "pull_request"));
 });
 
+test("qualified main can hand production builds to the private Intel workflow", () => {
+  const results = pr();
+  results.changes.outputs.publish_images = "false";
+  assert.doesNotThrow(() => validateCiResults(results, "push"));
+  results["server-tests"].result = "skipped";
+  assert.throws(() => validateCiResults(results, "push"), /server-tests/);
+});
+
 test("every failed, cancelled, missing or unknown required job fails closed, including the shard matrix", () => {
   for (const event of ["push", "pull_request", "workflow_dispatch"]) {
     for (const name of jobs) {

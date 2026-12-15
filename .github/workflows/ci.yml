@@ -24,6 +24,7 @@ jobs:
     outputs:
       server: ${{ steps.changes.outputs.server }}
       runtime: ${{ steps.changes.outputs.runtime }}
+      publish_images: ${{ steps.changes.outputs.publish_images }}
       server_hash: ${{ steps.changes.outputs.server_hash }}
       runtime_hash: ${{ steps.changes.outputs.runtime_hash }}
       image_root: ${{ steps.changes.outputs.image_root }}
@@ -36,6 +37,7 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PUBLISH_IMAGES: ${{ github.event_name != 'pull_request' && github.repository != '0xdoublesharp/entitle' }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -47,8 +49,9 @@ jobs:
           runtime_hash=$(git ls-files -z -- deploy/runtime.Dockerfile deploy/runtime-entrypoint.sh deploy/api-router-entrypoint.sh deploy/nginx.conf.template .dockerignore | sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)
           server=true
           runtime=true
-          # PRs qualify from source without registry access, including fork PRs.
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+          # The canonical repository qualifies source; the private Intel flow publishes images.
+          # Independent repositories may still publish from their own trusted workflows.
+          if [[ "$PUBLISH_IMAGES" == true ]]; then
             printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
             if docker manifest inspect "$image_root/entitle-server:input-$server_hash" >/dev/null 2>&1; then server=false; fi
             if docker manifest inspect "$image_root/entitle-web-runtime:input-$runtime_hash" >/dev/null 2>&1; then runtime=false; fi
@@ -68,7 +71,7 @@ jobs:
               esac
             done < <(git diff --name-only "$BASE_SHA" HEAD)
           fi
-          printf 'server=%s\nruntime=%s\n' "$server" "$runtime" >> "$GITHUB_OUTPUT"
+          printf 'server=%s\nruntime=%s\npublish_images=%s\n' "$server" "$runtime" "$PUBLISH_IMAGES" >> "$GITHUB_OUTPUT"
           printf 'server_hash=%s\nruntime_hash=%s\nimage_root=%s\n' "$server_hash" "$runtime_hash" "$image_root" >> "$GITHUB_OUTPUT"
 
   server-checks:
@@ -158,6 +161,7 @@ jobs:
         env:
           API_ROUTER_SMOKE: "1"
       - name: Pack immutable frontend
+        if: github.event_name == 'pull_request' || needs.changes.outputs.publish_images == 'true'
         env:
           SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -166,6 +170,7 @@ jobs:
           node scripts/deployment/frontend-release.mjs pack --input "$BUILD_DIR/marketing" --output "$BUILD_DIR/marketing-package/frontend.tar" --source-sha "$SOURCE_SHA" > "$BUILD_DIR/marketing-package/frontend.json"
           node scripts/deployment/frontend-release.mjs pack --input "$BUILD_DIR/hosted-web" --output "$BUILD_DIR/hosted-package/frontend.tar" --source-sha "$SOURCE_SHA" > "$BUILD_DIR/hosted-package/frontend.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request' || needs.changes.outputs.publish_images == 'true'
         with:
           name: frontend-${{ github.sha }}
           path: |
@@ -176,6 +181,7 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request' || needs.changes.outputs.publish_images == 'true'
         with:
           name: marketing-${{ github.sha }}
           path: |
@@ -185,6 +191,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request' || needs.changes.outputs.publish_images == 'true'
         with:
           name: hosted-frontend-${{ github.sha }}
           path: |
@@ -196,7 +203,7 @@ jobs:
 
   server-build:
     needs: changes
-    if: github.event_name != 'pull_request'
+    if: needs.changes.outputs.publish_images == 'true'
     outputs:
       digest: ${{ steps.cached.outputs.digest || steps.image.outputs.digest }}
     runs-on: ubuntu-latest
@@ -250,7 +257,7 @@ jobs:
   server-image:
     needs: [changes, server-build, server-checks, server-tests]
     if: >-
-      always() && github.event_name != 'pull_request' &&
+      always() && needs.changes.outputs.publish_images == 'true' &&
       needs.changes.result == 'success' && needs.server-build.result == 'success' &&
       (needs.server-checks.result == 'success' || (needs.changes.outputs.server == 'false' && needs.server-checks.result == 'skipped')) &&
       (needs.server-tests.result == 'success' || (needs.changes.outputs.server == 'false' && needs.server-tests.result == 'skipped'))
@@ -293,7 +300,7 @@ jobs:
   web-runtime:
     # Reusable runtime tags must also follow the runtime smoke checks.
     needs: [changes, frontend]
-    if: github.event_name != 'pull_request'
+    if: needs.changes.outputs.publish_images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
