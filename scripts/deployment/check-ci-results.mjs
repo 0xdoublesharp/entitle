@@ -16,12 +16,13 @@ export function validateCiResults(results, event) {
     const cachedServer =
       ["server-checks", "server-tests"].includes(name) &&
       results?.changes?.outputs?.server === "false";
-    const prImage =
-      event === "pull_request" &&
+    const skippedImage =
+      (event === "pull_request" ||
+        results?.changes?.outputs?.publish_images === "false") &&
       ["server-build", "server-image", "web-runtime"].includes(name);
     if (
       result !== "success" &&
-      !(result === "skipped" && (cachedServer || prImage))
+      !(result === "skipped" && (cachedServer || skippedImage))
     ) {
       throw new Error(`Required CI job did not succeed: ${name}`);
     }

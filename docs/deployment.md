@@ -188,7 +188,8 @@ origin, and build marketing with `WEB_APP_URL=https://your-app-host/`. Serve app
 and API on the same origin. No CORS or cookie-domain changes are required. Review
 Stripe allowed return/callback URLs and email links when changing the public origin.
 
-CI publishes `frontend-SHA` for the standalone app, `marketing-SHA` for marketing,
+Public pull-request CI publishes `frontend-SHA` for the standalone app,
+`marketing-SHA` for marketing,
 and `hosted-frontend-SHA` for the combined hosted layout. All use the same verified
 manifest/immutable asset publication format. The private promotion workflow chooses
 the hosted artifact and retains explicit compatibility with older single-site releases.
@@ -233,7 +234,9 @@ integration imports. `packages/shared` contains browser-safe shared definitions.
 The server image contains no frontend assets, test code or browser dependencies.
 `pnpm build` still produces both targets for local development.
 
-Public CI checks and builds source without production credentials. It reuses
+Public CI qualifies source without production credentials. The private Entitle
+release workflow builds the production images and hosted frontend from the exact
+qualified main commit on the Intel Linux runner. It reuses
 server and web-runtime images by hashes of their build inputs and publishes
 frontend archives with checksums. Production configuration and promotion live in
 a separate private repository. A frontend-only publication replaces files under
