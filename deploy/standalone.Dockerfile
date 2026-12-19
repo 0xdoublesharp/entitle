@@ -9,7 +9,7 @@ FROM scratch AS pnpm-arm64
 ADD --checksum=sha256:e7ca24224eb626a032828ec584c67903ad2f389911b849d009ed70a19f70d8d3 https://registry.npmjs.org/@pnpm/exe.linux-arm64/-/exe.linux-arm64-12.14.0.tgz /pnpm.tgz
 FROM pnpm-${TARGETARCH} AS pnpm
 
-FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS toolchain
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS toolchain
 # Install the pinned native CLI directly; npm is not needed in the build stages.
 COPY --from=pnpm /pnpm.tgz /pnpm.tgz
 RUN tar -xzf /pnpm.tgz -C /usr/local/bin --strip-components=1 package/pnpm && rm /pnpm.tgz
@@ -55,7 +55,7 @@ RUN if [ -z "$WEB_PUBLIC_ORIGIN" ]; then unset WEB_PUBLIC_ORIGIN; fi \
     && node scripts/build-web.ts \
     && test -f /build/web/index.html -a -f /build/web/seller.html -a -f /build/web/legal/source.tar.gz
 
-FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 ENV NODE_ENV=production PORT=3211 WEB_DIR=/app/web DATA_DIR=/data SERVER_ROLE=all \
     DEPLOYMENT_MODE=standalone APP_BASE_PATH=
 WORKDIR /app
