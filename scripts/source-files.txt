@@ -102,6 +102,7 @@ packages/sdk/tsconfig.json
 packages/shared/app-path.ts
 packages/shared/license-search.ts
 packages/shared/package.json
+packages/shared/regional-pricing.ts
 packages/shared/site.ts
 packages/shared/tenant.ts
 packages/wordpress-sdk/README.md
@@ -207,6 +208,7 @@ src/migrations/022_plan_catalog_fields.ts
 src/migrations/023_licensing_commerce_growth.ts
 src/migrations/024_bundle_offers.ts
 src/migrations/025_platform_evolution.ts
+src/migrations/026_regional_pricing.ts
 src/oidc-api.ts
 src/oidc-client.ts
 src/oidc-publishing.ts
@@ -225,6 +227,8 @@ src/privacy-attribution.ts
 src/publication-policy.ts
 src/queue.ts
 src/read-cache.ts
+src/regional-pricing.ts
+src/regional-stripe.ts
 src/release-channels.ts
 src/releases.ts
 src/sandbox-api.ts
@@ -351,6 +355,7 @@ tests/privacy-worker-limits.test.ts
 tests/promotions-checkout.test.ts
 tests/publication.test.ts
 tests/read-cache.test.ts
+tests/regional-pricing.test.ts
 tests/release-channels.test.ts
 tests/releases.test.ts
 tests/review-billing.test.ts
@@ -428,6 +433,7 @@ web/public/social/home.png
 web/public/social/home.svg
 web/public/social/seller.png
 web/public/social/seller.svg
+web/regional-pricing.ts
 web/seller-bundles.ts
 web/site.ts
 web/style.css

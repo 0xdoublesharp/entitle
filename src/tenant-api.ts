@@ -1,3 +1,4 @@
+import { edgeCountry, quote, readPolicy } from "./regional-pricing.ts";
 import { freeLicenseRoutes } from "./free-license-api.ts";
 import type { ReadCache } from "./read-cache.ts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -96,18 +97,20 @@ export async function buyerRoutes(
   await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
     const { db, tenant, config } = context(req);
+    const policy = readPolicy(tenant);
+    const country = edgeCountry(req, config);
     const products = await db("products")
       .where({ tenant_id: tenant.id })
       .select("id", "name", "slug", "framework", "framework_config");
     const plans = Map.groupBy(
-      await db("plans")
+      await db<Plan>("plans")
         .where({ tenant_id: tenant.id })
         .whereNull("archived_at")
         .select(
           "id",
           "product_id",
           "name",
-          "site_allowance",
+          "tenant_id", "stripe_price_id", "site_allowance",
           "unit_amount",
           "currency",
           "billing_interval",
@@ -117,23 +120,17 @@ export async function buyerRoutes(
     for (const p of products) {
       p.frameworkConfig = JSON.parse(p.framework_config);
       delete p.framework_config;
-      p.plans = (plans.get(p.id) ?? []).map(
-        ({
-          id,
-          name,
-          site_allowance,
-          unit_amount,
-          currency,
-          billing_interval,
-        }) => ({
-          id,
-          name,
-          site_allowance,
-          unit_amount,
-          currency,
-          billing_interval,
-        }),
-      );
+      p.plans = (plans.get(p.id) ?? []).map((plan) => {
+        const { id, name, site_allowance, unit_amount, currency, billing_interval } = plan;
+        const regional = quote(policy, plan, country);
+        return {
+          id, name, site_allowance, billing_interval,
+          unit_amount: regional?.unit_amount ?? unit_amount,
+          currency: regional?.currency ?? currency,
+          ...(regional ? { regional: { country, revision: regional.revision,
+            standardAmount: unit_amount, standardCurrency: currency } } : {}),
+        };
+      });
     }
     return {
       tenant: { slug: tenant.slug, name: tenant.name },
@@ -157,6 +154,7 @@ export async function buyerRoutes(
     const input = z
       .object({
         planId: bounded,
+        regionalQuote: z.string().min(1).max(100).optional(),
         email: z.email().max(254),
         uiMode: z.enum(["hosted", "elements"]).default("hosted"),
         promotionCode: z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
@@ -182,7 +180,7 @@ export async function buyerRoutes(
         plan.product_id,
       );
       if (
-        !promotionCode &&
+        !input.regionalQuote && !promotionCode &&
         resolved.code.promotion_code &&
         tenant.allow_promotion_codes === 1
       ) {
@@ -196,7 +194,7 @@ export async function buyerRoutes(
       customerId,
       input.uiMode,
       guest,
-      { promotionCode, renewLicenseId: input.renewLicenseId },
+      { promotionCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote, country: edgeCountry(req, config) },
     );
   });
   api.post("/bundle-offers/:id/checkout", { config: apiLimit(10) }, async (req, reply) => {
@@ -473,7 +471,7 @@ export async function buyerRoutes(
     );
     const plans = new Map(
       (
-        await db("plans")
+        await db<Plan>("plans")
           .where({ tenant_id: tenant.id })
           .whereIn("product_id", ownedLicenses().select("product_id"))
       ).map((plan) => [plan.id, plan]),

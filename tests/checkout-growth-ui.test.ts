@@ -777,7 +777,7 @@ test("invalid plan and suspended renewal links fall back, and canceling an upgra
   ]);
 });
 
-const mountPanel = async (page: string, fetcher: typeof fetch, onExpired?: () => void) => {
+const mountPanel = async (page: string, fetcher: typeof fetch, onExpired?: () => void, includePlans = false) => {
   reset("/app/seller");
   const meta = dom.document.createElement("meta");
   meta.name = "entitle-app-base";
@@ -793,7 +793,7 @@ const mountPanel = async (page: string, fetcher: typeof fetch, onExpired?: () =>
         api,
         platform: api,
         hosted: false,
-        products: [],
+        products: includePlans ? products : [],
         confirm: () => {},
         ...(onExpired ? { onExpired } : {}),
       }),
@@ -1149,4 +1149,47 @@ test("seller license filters, CSV export, and inline edits use the selected work
   element<HTMLInputElement>("#include-paid-plan").click();
   await flush();
   assert.match(element('select[id="price-id"]').textContent!, /\$299 one-time/);
+});
+
+test("regional plan shows a clear standard price fallback and never stacks a prefilled promo", async () => {
+  const checkouts = await mountBuyer("promo=SALE", [], true, { offers: [], standaloneProducts: [{
+    id: "p", name: "Plugin", plans: [{ id: "plan", name: "Annual", site_allowance: 1,
+      unit_amount: 349900, currency: "inr", billing_interval: "year",
+      regional: { country: "IN", revision: "regional", standardAmount: 9900, standardCurrency: "usd" } }],
+  }] });
+  assert.match(element(".regional-choice").textContent!, /India/);
+  assert.match(element(".plan-price").textContent!, /3,499/);
+  assert.equal(dom.document.querySelector("#promotion-code"), null);
+  const toggle = element<HTMLInputElement>("#regional-price");
+  toggle.click();
+  await flush();
+  assert.match(element(".plan-price").textContent!, /\$99/);
+  assert.equal(element<HTMLInputElement>("#promotion-code").value, "SALE");
+  toggle.click();
+  await input("#checkout-email", "buyer@example.test");
+  await submit(".checkout-form");
+  assert.deepEqual(checkouts, [{ planId: "plan", email: "buyer@example.test", uiMode: "elements", regionalQuote: "regional" }]);
+});
+
+test("seller can opt in, preview, and cap regional prices", async () => {
+  const writes: unknown[] = [];
+  const regionalPricing = { enabled: false, maxDiscount: 60, products: {}, countries: {}, minimums: {} };
+  await mountPanel("commerce", async (_url, init) => {
+    if (init?.method === "PUT") writes.push(JSON.parse(String(init.body)));
+    return Response.json({ settings: { regionalPricing }, regionalRouting: true,
+      regions: [{ regional_country: "IN", payments: 1, paid: 349900, currency: "inr", refunded: 0, reviews: 1 }],
+      reviewPayments: [{ regional_country: "IN", invoice_id: "in_review" }] });
+  }, undefined, true);
+  assert.match(element(".regional-preview").textContent!, /India/);
+  assert.match(element("#regional-settings").textContent!, /in_review/);
+  assert.match(element(".regional-preview").textContent!, /Publisher plugin/);
+  element<HTMLInputElement>(".regional-settings > .feature-checkbox input:not(#regional-enabled)").click();
+  await flush();
+  await input(".regional-settings > .regional-settings input[type=number]", "85");
+  assert.match(element(".regional-preview").textContent!, /10,199/);
+  await click("Reset India");
+  element<HTMLInputElement>("#regional-enabled").click();
+  await input("#regional-settings input[type=number]", "40");
+  await submit("#tax-settings");
+  assert.deepEqual(writes, [{ regionalPricing: { ...regionalPricing, enabled: true, maxDiscount: 40 } }]);
 });

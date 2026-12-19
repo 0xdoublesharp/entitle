@@ -3148,7 +3148,7 @@ test("new seller panels load only on navigation and use the existing confirmatio
     ),
     false,
   );
-  await click("Tax settings");
+  await click("Pricing & tax");
   assert.ok(dom.document.querySelector("#tax-settings"));
   await click("Webhooks");
   await click("Disable webhook");
@@ -3755,7 +3755,7 @@ test("workspace navigation groups new tools and offers a compact mobile page sel
   // The page h1 is visually hidden, so every feature tab shows its own heading.
   for (const [page, heading] of [
     ["security", "Account security"],
-    ["commerce", "Tax settings"],
+    ["commerce", "Pricing & tax"],
     ["sandbox", "Sandbox"],
     ["operations", "Operations"],
     ["webhooks", "Outgoing webhooks"],

@@ -1,3 +1,4 @@
+import { regionalPolicySchema } from "./regional-pricing.ts";
 import { z } from "zod";
 import { genericApi } from "./cli-api.ts";
 import { readRegularFile } from "./cli-files.ts";
@@ -62,6 +63,7 @@ const commerceSettings = z
     collectTaxId: z.boolean(),
     collectBillingAddress: z.boolean(),
     allowPromotionCodes: z.boolean().optional(),
+    regionalPricing: regionalPolicySchema.optional(),
   })
   .strict();
 const licenseFilters = {
@@ -793,6 +795,7 @@ export const agentOperations: Record<string, Operation> = {
     schema: z
       .object({
         planId: id.max(200),
+        regionalQuote: id.max(100).optional(),
         email: z.email().max(254),
         uiMode: z.enum(["hosted", "elements"]).optional(),
         promotionCode: z

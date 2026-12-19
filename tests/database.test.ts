@@ -142,6 +142,7 @@ test("SQLite migration preserves constraints and reruns without deleting records
       "023_licensing_commerce_growth",
       "024_bundle_offers",
       "025_platform_evolution",
+      "026_regional_pricing",
     ]);
     await assert.rejects(
       db("plans").insert({
@@ -479,6 +480,7 @@ test(
         { name: "023_licensing_commerce_growth" },
         { name: "024_bundle_offers" },
         { name: "025_platform_evolution" },
+        { name: "026_regional_pricing" },
       ]);
     } finally {
       try {
@@ -534,6 +536,7 @@ test("migration002 upgrades existing products without changing original migratio
       "023_licensing_commerce_growth",
       "024_bundle_offers",
       "025_platform_evolution",
+      "026_regional_pricing",
     ]);
     assert.equal(
       (await db("products").where({ id: "legacy" }).first()).plugin_basename,

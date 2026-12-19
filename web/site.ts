@@ -167,7 +167,7 @@ const sellerPages = [
   { id: "setup", label: "Client setup", icon: icons.code },
   { id: "keys", label: "API keys", icon: icons.key },
   { id: "billing", label: "Billing", icon: icons.card },
-  { id: "commerce", label: "Tax settings", icon: icons.receipt },
+  { id: "commerce", label: "Pricing & tax", icon: icons.receipt },
   { id: "sandbox", label: "Sandbox", icon: icons.flask },
   { id: "operations", label: "Operations", icon: icons.pulse },
   { id: "webhooks", label: "Webhooks", icon: icons.webhook },

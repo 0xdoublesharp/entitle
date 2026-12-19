@@ -1,3 +1,4 @@
+import { defaultRegionalPolicy } from "../packages/shared/regional-pricing.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
@@ -182,10 +183,18 @@ for (const deploymentMode of ["standalone", "hosted"] as const)
         payload,
       });
       assert.equal(response.statusCode, 200, response.body);
-      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false });
+      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false, regionalPricing: defaultRegionalPolicy() });
       assert.equal(response.json().features.tax, true);
+      await db("invoice_metrics").insert(["primary", "other"].map((tenant_id) => ({
+        tenant_id, invoice_id: "in_" + tenant_id, currency: "inr", paid_minor: 349900,
+        refunded_minor: 1000, regional_country: "IN", regional_review: 1,
+      })));
       response = await app.inject({ url: "/commerce/settings", headers });
-      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false });
+      assert.deepEqual(response.json().reviewPayments, [{ regional_country: "IN", invoice_id: "in_primary" }]);
+      assert.equal(response.json().regions.length, 1);
+      assert.equal(Number(response.json().regions[0].paid), 349900);
+      assert.equal(Number(response.json().regions[0].refunded), 1000);
+      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false, regionalPricing: defaultRegionalPolicy() });
       assert.equal(response.json().features.automations, true);
       assert.equal(response.body.includes(config.secret), false);
       assert.equal(response.body.includes("stripeSecret"), false);

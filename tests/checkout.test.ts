@@ -425,3 +425,26 @@ test("a large international catalog keeps currencies and billing terms distinct 
   assert.equal(planPrice({ unit_amount: 19900, currency: "usd", billing_interval: "year" }), "$199 / year");
   assert.equal(planPrice({ unit_amount: 39900, currency: "nzd", billing_interval: "lifetime" }), "NZ$399 one-time");
 });
+
+test("the regional billing element checks country before confirmation and is released", async () => {
+  const f = fixture();
+  let country = "US";
+  let destroyed = false;
+  f.sdk.createBillingAddressElement = () => ({
+    mount: () => {},
+    destroy: () => { destroyed = true; },
+    getValue: async () => ({ complete: true, value: { address: { country } } }),
+  });
+  const controller = new CheckoutController(async () => ({ initCheckoutElementsSdk: (options) => {
+    assert.equal(options.defaultValues?.billingAddress?.address.country, "IN");
+    return f.sdk;
+  } }), () => {});
+  await controller.start({ ...details(), regionalCountry: "IN" }, f.container, "buyer@example.test", f.container);
+  await controller.confirm();
+  assert.match(controller.state.error, /standard price/);
+  assert.equal(destroyed, false);
+  country = "IN";
+  await controller.confirm();
+  assert.equal(destroyed, true);
+  assert.equal(controller.state.phase, "pending");
+});

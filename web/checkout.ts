@@ -1,3 +1,5 @@
+import { stripeExponent } from "../packages/shared/regional-pricing.ts";
+export { stripeExponent };
 import { loadStripe } from "@stripe/stripe-js/pure/index.js";
 import type {
   Appearance,
@@ -10,6 +12,7 @@ export interface ElementsCheckout {
   clientSecret: string;
   publishableKey: string;
   stripeAccount?: string;
+  regionalCountry?: string;
   returnUrl: string;
 }
 export type CheckoutSession = Pick<
@@ -30,6 +33,11 @@ export interface CheckoutActions {
 }
 export interface CheckoutSdk {
   on(event: "change", callback: (session: CheckoutSession) => void): void;
+  createBillingAddressElement?(): {
+    mount(container: HTMLElement): void;
+    destroy(): void;
+    getValue(): Promise<{ complete: boolean; value: { address: { country: string } } }>;
+  };
   createPaymentElement(): {
     on(event: "loaderror", callback: () => void): void;
     mount(container: HTMLElement): void;
@@ -99,6 +107,7 @@ export class CheckoutController {
   private details: ElementsCheckout | null = null;
   private element: ReturnType<CheckoutSdk["createPaymentElement"]> | null =
     null;
+  private address: ReturnType<NonNullable<CheckoutSdk["createBillingAddressElement"]>> | null = null;
   private actions: CheckoutActions | null = null;
   private loader: CheckoutLoader;
   private changed: (state: CheckoutState) => void;
@@ -114,6 +123,8 @@ export class CheckoutController {
     if (this.details) this.details.clientSecret = "";
     this.details = null;
     this.actions = null;
+    this.address?.destroy();
+    this.address = null;
     this.element?.destroy();
     this.element = null;
   }
@@ -153,6 +164,7 @@ export class CheckoutController {
     details: ElementsCheckout,
     container: HTMLElement,
     email: string,
+    addressContainer?: HTMLElement,
   ) {
     this.dispose();
     const revision = this.revision;
@@ -167,9 +179,15 @@ export class CheckoutController {
       const sdk = stripe.initCheckoutElementsSdk({
         clientSecret: details.clientSecret,
         elementsOptions: { appearance },
-        defaultValues: { email },
+        defaultValues: { email, ...(details.regionalCountry
+          ? { billingAddress: { address: { country: details.regionalCountry } } } : {}) },
       });
       details.clientSecret = "";
+      if (details.regionalCountry) {
+        if (!addressContainer || !sdk.createBillingAddressElement) throw Error("Billing form unavailable");
+        this.address = sdk.createBillingAddressElement();
+        this.address.mount(addressContainer);
+      }
       this.element = sdk.createPaymentElement();
       this.element.on("loaderror", () => {
         if (revision !== this.revision || !this.element) return;
@@ -215,6 +233,15 @@ export class CheckoutController {
     const revision = this.revision;
     this.update({ phase: "submitting", error: "" });
     try {
+      if (this.address) {
+        const billing = await this.address.getValue();
+        if (revision !== this.revision) return;
+        if (!billing.complete || billing.value.address.country !== this.details.regionalCountry) {
+          this.update({ phase: "ready", error: !billing.complete ? "Complete your billing address." :
+            "This price is for a different billing country. Cancel checkout and uncheck regional pricing to use the standard price." });
+          return;
+        }
+      }
       const result = await this.actions.confirm({
         returnUrl: this.details.returnUrl,
         redirect: "if_required",
@@ -266,19 +293,6 @@ const intervals = {
 export const planInterval = (plan: PlanPricing) => {
   if (plan.billing_interval === "lifetime") return intervals.lifetime;
   return plan.billing_interval === "month" ? intervals.month : intervals.year;
-};
-// Stripe's documented amount exponents. Every other currency, including ISK,
-// UGX, HUF and TWD, uses two decimals even where Intl displays no minor units
-// (unit_amount 500 is 5 ISK).
-const stripeZeroDecimal = new Set([
-  "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA",
-  "PYG", "RWF", "VND", "VUV", "XAF", "XOF", "XPF",
-]);
-const stripeThreeDecimal = new Set(["BHD", "JOD", "KWD", "OMR", "TND"]);
-/** Decimal places in Stripe's integer amounts for a currency. */
-export const stripeExponent = (currency: string) => {
-  const code = currency.toUpperCase();
-  return stripeZeroDecimal.has(code) ? 0 : stripeThreeDecimal.has(code) ? 3 : 2;
 };
 /** Formats integer Stripe amounts without losing precision on large totals. */
 export function formatMinorAmount(

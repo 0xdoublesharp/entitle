@@ -1,3 +1,4 @@
+import { checkBasePrice } from "./regional-stripe.ts";
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
@@ -143,6 +144,7 @@ export async function bundleSellerRoutes(
         "bundle_slug_conflict",
         "This bundle slug is already in use.",
       );
+      await checkBasePrice(tx, tenant.id, input.stripePriceId);
       const offerOwner = await tx<BundleOfferRow>("bundle_offers")
         .where({ tenant_id: tenant.id, stripe_price_id: input.stripePriceId })
         .first("id");

@@ -25,6 +25,7 @@ a present empty string; omit optional price/account IDs until configured.
 | `STANDALONE_OWNER_EMAIL`    | Empty                           | Required in standalone production; normalized email allowed to sign in as owner.                                        |
 | `APP_SECRET`                | Required                        | Exactly 64 hexadecimal characters. Protect and back up for encrypted retry/outbox state.                                |
 | `OPERATOR_TOKEN`            | Required                        | At least 32 random characters; independent from seller keys and `APP_SECRET`. The published placeholder is rejected.     |
+| `PPP_COUNTRY_HEADER` | Disabled | Name of a country header overwritten by a trusted geolocation proxy. Requires `TRUST_PROXY`. |
 | `TRUST_PROXY`               | Disabled                        | Required in production. Comma-separated exact addresses, CIDR subnets with a nonzero prefix, or `loopback`, `linklocal` and `uniquelocal`. `true` and `/0` ranges are refused. |
 | `PRIVILEGED_AUTH_POLICY`    | `hardware`                      | `hardware` or `passkey`; which keys approve API-key changes, browser releases, trusted publishers and workspace removal. Other values fail at startup. |
 | `DEVELOPMENT_HOST_SUFFIXES` | Empty                           | Comma-separated explicit host/suffix exemptions for site seat accounting. Exact or dot-delimited matching.              |
@@ -314,3 +315,24 @@ production service configuration.
 each operator-enabled CI provider. GitHub Actions is enabled by default. See
 [OIDC publishing](oidc-publishing.md#gitlab-and-other-providers) for configuration
 and the seller trust rules required before any CI identity can publish.
+
+## Regional price routing
+
+Leave `PPP_COUNTRY_HEADER` unset until the ingress derives the buyer's country
+from the client IP. The default web proxy alone does not supply geolocation.
+Strip any incoming copy of the chosen header and overwrite it at the trusted
+edge on **both** catalog and checkout requests. For example, set
+`PPP_COUNTRY_HEADER=X-Entitle-Country` only if your edge controls that header
+and supplies a single uppercase ISO 3166-1 alpha-2 value such as `IN`.
+Restrict direct access to the origin so callers cannot bypass the edge.
+Set `TRUST_PROXY` to the actual proxy addresses and ensure the last trusted
+hop supplies `X-Forwarded-For`. Keep the catalog out of shared caches.
+Do not forward a storefront server's location as the buyer's country.
+
+Verify that spoofed headers cannot affect the catalog, that a request from
+a supported market shows the seller preview price, and that a missing header
+shows the standard price. In a Stripe sandbox, exercise both Checkout modes,
+the seller's enabled currencies, minimum charges, tax settings, renewals and
+refunds. For India, check [Stripe's recurring payment requirements](https://docs.stripe.com/india-recurring-payments?integration=subscriptions)
+for the payment methods you offer. Keep price switching disabled in any
+customer portal that would expose regional prices outside Entitle.

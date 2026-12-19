@@ -113,6 +113,7 @@ export interface Config {
   dailyEmailLimit?: number;
   platformDailyEmailLimit?: number;
   maxSellerSignupsPerHour?: number;
+  pppCountryHeader?: string;
   trustProxy?: string | false;
   /** "hardware": operator-approved device-bound keys; "passkey": any user-verified passkey. */
   privilegedAuthPolicy?: z.infer<typeof privilegedAuthPolicySchema>;
@@ -274,6 +275,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   )
     throw Error("Stripe secret key must match STRIPE_LIVE_MODE");
   const trustProxy = trustedProxies(env.TRUST_PROXY);
+  const countryHeader = env.PPP_COUNTRY_HEADER?.toLowerCase();
+  if (countryHeader && (!trustProxy || !/^[a-z][a-z0-9-]{1,62}$/.test(countryHeader)))
+    throw Error("PPP_COUNTRY_HEADER requires a valid header name and TRUST_PROXY");
   const privilegedAuthPolicy = privilegedAuthPolicySchema.parse(
     env.PRIVILEGED_AUTH_POLICY || undefined,
   );
@@ -554,6 +558,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     platformDailyEmailLimit: limits.PLATFORM_DAILY_EMAIL_LIMIT,
     maxSellerSignupsPerHour: limits.MAX_SELLER_SIGNUPS_PER_HOUR,
     trustProxy,
+    ...(countryHeader ? { pppCountryHeader: countryHeader } : {}),
     privilegedAuthPolicy,
     trialDays: limits.TRIAL_DAYS,
     graceDays: limits.GRACE_DAYS,

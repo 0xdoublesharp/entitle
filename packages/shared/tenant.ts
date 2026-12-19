@@ -23,6 +23,7 @@ export interface Tenant {
   automatic_tax?: number;
   collect_tax_id?: number;
   collect_billing_address?: number;
+  regional_pricing?: string | null;
   allow_promotion_codes?: number;
   signing_public_key?: string | null;
   signing_private_key_cipher?: string | null;
