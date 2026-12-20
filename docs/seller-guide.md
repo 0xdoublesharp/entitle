@@ -107,7 +107,10 @@ a suggestion uses the standard price unless a known country has an override.
   discount caps. A price that would no longer save the buyer money reverts
   to the standard offer.
 
-The [operator must configure location routing](configuration.md#regional-price-routing).
+Entitle detects the buyer's country from their IP address. The first time
+you enable regional pricing, buyers may briefly see standard prices while
+the country database downloads. If detection stays unavailable, ask your
+operator to check [country detection](configuration.md#regional-price-routing).
 Entitle creates and reuses fixed prices on your Stripe account as buyers
 start checkout. Allow the integration to read and create prices. Keep those
 prices available for existing purchases. Changes apply to new checkouts.

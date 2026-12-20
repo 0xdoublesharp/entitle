@@ -167,6 +167,7 @@ src/cli-files.ts
 src/cli.ts
 src/commerce-admin.ts
 src/config.ts
+src/country-routing.ts
 src/crypto.ts
 src/db.ts
 src/email-layout.ts
@@ -299,6 +300,7 @@ tests/complimentary.test.ts
 tests/config.test.ts
 tests/core-coverage.test.ts
 tests/core.test.ts
+tests/country-routing.test.ts
 tests/coverage-gate.test.ts
 tests/crypto.test.ts
 tests/database.test.ts

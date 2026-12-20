@@ -1,5 +1,6 @@
 import { appPath } from "../packages/shared/app-path.ts";
 import { handlerOwnsSocketTimeout } from "./http-timeout.ts";
+import { CountryRouting } from "./country-routing.ts";
 import { ReadCache } from "./read-cache.ts";
 import Fastify, { LogController, type FastifyRequest } from "fastify";
 import cookie from "@fastify/cookie";
@@ -345,6 +346,8 @@ export async function buildApp(
       : {}),
   });
   app.addHook("onClose", () => reads.close());
+  const countries = new CountryRouting(config, app.log);
+  app.addHook("onClose", () => countries.close());
   const platformAuth = new PlatformAuth(db, config, options.oidcFetch),
     tenants = new Tenants(db, config),
     platform = options.platformBilling ?? new PlatformBilling(db, config);
@@ -407,6 +410,7 @@ export async function buildApp(
     return {
       db,
       config: tenantConfig,
+      countries,
       tenant,
       licensing,
       stripe,

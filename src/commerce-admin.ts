@@ -19,7 +19,7 @@ const settingsSchema = z
   .strict();
 type CommerceContext = (
   req: FastifyRequest,
-) => Pick<ReturnType<TenantContextFor>, "db" | "config" | "tenant" | "stripe">;
+) => Pick<ReturnType<TenantContextFor>, "db" | "config" | "tenant" | "stripe" | "countries">;
 
 export async function commerceAdminRoutes(
   app: FastifyInstance,
@@ -43,23 +43,27 @@ export async function commerceAdminRoutes(
     );
     return { ...services, taxSettings: tenant };
   }
-  const view = (
+  const view = async (
+    countries: ReturnType<CommerceContext>["countries"],
     tenant: ReturnType<CommerceContext>["tenant"],
     config: ReturnType<CommerceContext>["config"],
     taxSettings: Pick<typeof tenant, "automatic_tax" | "collect_tax_id" | "collect_billing_address" | "allow_promotion_codes" | "regional_pricing">,
-  ) => ({
-    settings: {
-      automaticTax: taxSettings.automatic_tax === 1,
-      collectTaxId: taxSettings.collect_tax_id === 1,
-      collectBillingAddress: taxSettings.collect_billing_address === 1,
-      regionalPricing: readPolicy(taxSettings),
-      allowPromotionCodes: taxSettings.allow_promotion_codes === 1,
-    },
-    regionalRouting: !!config.pppCountryHeader,
-    features: featureEntitlements(config, tenant),
-  });
+  ) => {
+    const regionalPricing = readPolicy(taxSettings);
+    return {
+      settings: {
+        automaticTax: taxSettings.automatic_tax === 1,
+        collectTaxId: taxSettings.collect_tax_id === 1,
+        collectBillingAddress: taxSettings.collect_billing_address === 1,
+        regionalPricing,
+        allowPromotionCodes: taxSettings.allow_promotion_codes === 1,
+      },
+      regionalRouting: await countries.available(regionalPricing.enabled),
+      features: featureEntitlements(config, tenant),
+    };
+  };
   app.get("/commerce/settings", limit, async (req) => {
-    const { db, tenant, config, taxSettings } = await authorize(req, false);
+    const { db, tenant, config, taxSettings, countries } = await authorize(req, false);
     const regions = await db("invoice_metrics").where({ tenant_id: tenant.id })
       .whereNotNull("regional_country").select("regional_country", "currency")
       .groupBy("regional_country", "currency").orderBy(["regional_country", "currency"])
@@ -72,10 +76,10 @@ export async function commerceAdminRoutes(
           .limit(25)
           .select("regional_country", "invoice_id")
       : [];
-    return { ...view(tenant, config, taxSettings), regions, reviewPayments };
+    return { ...await view(countries, tenant, config, taxSettings), regions, reviewPayments };
   });
   app.put("/commerce/settings", limit, async (req) => {
-    const { db, tenant, config, stripe } = await authorize(req, true);
+    const { db, tenant, config, stripe, countries } = await authorize(req, true);
     const input = settingsSchema.parse(req.body);
     if (input.automaticTax) await stripe.validateTaxSettings();
     const { user } = await auth.seller(req, false);
@@ -107,7 +111,7 @@ export async function commerceAdminRoutes(
       });
       return (await tx("tenants").where({ id: tenant.id }).first())!;
     });
-    return view(tenant, config, settings);
+    return view(countries, tenant, config, settings);
   });
   app.put("/commerce/products/:id/tax-code", limit, async (req) => {
     const { db, tenant, stripe } = await authorize(req, true);

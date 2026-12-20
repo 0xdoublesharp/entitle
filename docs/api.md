@@ -520,7 +520,9 @@ changing it. This example uses an illustrative fixed exchange rate.
 Minimums use integer minor units. Product UUIDs map to maximum discount
 percentages. Discounts are whole numbers from 0 to 90. Country overrides
 accept a discount, a complete fixed conversion (up to six decimal places),
-or both. GET includes `regionalRouting` for the operator configuration and
+or both. `regionalRouting` reports whether country detection is configured.
+For an enabled local policy it stays false until a usable database is loaded.
+GET also includes
 `regions` for reconciled payment counts, paid and refunded minor units and
 review counts by country and currency. `reviewPayments` includes up to 25 flagged Stripe invoice or PaymentIntent IDs. See [regional pricing](seller-guide.md#offer-regional-pricing).
 

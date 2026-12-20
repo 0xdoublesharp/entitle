@@ -113,6 +113,8 @@ export interface Config {
   dailyEmailLimit?: number;
   platformDailyEmailLimit?: number;
   maxSellerSignupsPerHour?: number;
+  pppLocation?: "local" | "header" | "off";
+  pppDatabase?: string;
   pppCountryHeader?: string;
   trustProxy?: string | false;
   /** "hardware": operator-approved device-bound keys; "passkey": any user-verified passkey. */
@@ -276,7 +278,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw Error("Stripe secret key must match STRIPE_LIVE_MODE");
   const trustProxy = trustedProxies(env.TRUST_PROXY);
   const countryHeader = env.PPP_COUNTRY_HEADER?.toLowerCase();
-  if (countryHeader && (!trustProxy || !/^[a-z][a-z0-9-]{1,62}$/.test(countryHeader)))
+  const location = z.enum(["auto", "local", "header", "off"]).parse(env.PPP_LOCATION || "auto");
+  const pppLocation = location === "auto" ? (countryHeader ? "header" : "local") : location;
+  if (pppLocation === "header" && (!countryHeader || !trustProxy || !/^[a-z][a-z0-9-]{1,62}$/.test(countryHeader)))
     throw Error("PPP_COUNTRY_HEADER requires a valid header name and TRUST_PROXY");
   const privilegedAuthPolicy = privilegedAuthPolicySchema.parse(
     env.PRIVILEGED_AUTH_POLICY || undefined,
@@ -558,7 +562,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     platformDailyEmailLimit: limits.PLATFORM_DAILY_EMAIL_LIMIT,
     maxSellerSignupsPerHour: limits.MAX_SELLER_SIGNUPS_PER_HOUR,
     trustProxy,
-    ...(countryHeader ? { pppCountryHeader: countryHeader } : {}),
+    pppLocation,
+    ...(pppLocation === "header" && countryHeader ? { pppCountryHeader: countryHeader } : {}),
+    ...(pppLocation === "local" && env.PPP_MMDB_PATH ? { pppDatabase: resolve(env.PPP_MMDB_PATH) } : {}),
     privilegedAuthPolicy,
     trialDays: limits.TRIAL_DAYS,
     graceDays: limits.GRACE_DAYS,

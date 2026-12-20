@@ -1,4 +1,5 @@
-import { edgeCountry, quote, readPolicy } from "./regional-pricing.ts";
+import type { CountryRouting } from "./country-routing.ts";
+import { quote, readPolicy } from "./regional-pricing.ts";
 import { freeLicenseRoutes } from "./free-license-api.ts";
 import type { ReadCache } from "./read-cache.ts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -34,6 +35,7 @@ import {
 
 export interface TenantServices {
   reads: ReadCache;
+  countries: CountryRouting;
   db: DB;
   config: Config;
   tenant: Tenant;
@@ -96,9 +98,9 @@ export async function buyerRoutes(
   await activationPairingPublicRoutes(api, context);
   await activationPairingBuyerRoutes(api, context);
   api.get("/catalog", async (req) => {
-    const { db, tenant, config } = context(req);
+    const { db, tenant, config, countries } = context(req);
     const policy = readPolicy(tenant);
-    const country = edgeCountry(req, config);
+    const country = policy.enabled ? await countries.lookup(req) : undefined;
     const products = await db("products")
       .where({ tenant_id: tenant.id })
       .select("id", "name", "slug", "framework", "framework_config");
@@ -143,7 +145,7 @@ export async function buyerRoutes(
     };
   });
   api.post("/checkout", { config: apiLimit(10) }, async (req, reply) => {
-    const { db, tenant, auth, stripe, config } = context(req);
+    const { db, tenant, auth, stripe, config, countries } = context(req);
     check(
       config.localBilling || stripeConfigured(config),
       503,
@@ -194,7 +196,10 @@ export async function buyerRoutes(
       customerId,
       input.uiMode,
       guest,
-      { promotionCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote, country: edgeCountry(req, config) },
+      {
+        promotionCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote,
+        country: input.regionalQuote && readPolicy(tenant).enabled ? await countries.lookup(req) : undefined,
+      },
     );
   });
   api.post("/bundle-offers/:id/checkout", { config: apiLimit(10) }, async (req, reply) => {

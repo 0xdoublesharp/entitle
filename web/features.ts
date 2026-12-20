@@ -865,7 +865,7 @@ export const SellerFeaturePanel = defineComponent({
             "Adjust prices by country and preview what buyers will pay.", [regional.render(props.products)]),
         ],
         async () => {
-          await mutate(
+          const saved = await mutate<{ regionalRouting?: boolean }>(
             "/commerce/settings",
             {
               ...(regional.policy.value ? { regionalPricing: regional.policy.value } : {}),
@@ -883,6 +883,7 @@ export const SellerFeaturePanel = defineComponent({
             },
             "PUT",
           );
+          if (saved?.regionalRouting !== undefined) regional.routed.value = saved.regionalRouting;
           notice.value = regional.policy.value ? "Commerce settings saved." : "Tax settings saved.";
         },
       ),

@@ -131,7 +131,7 @@ export function regionalEditor() {
           h(
             "p",
             { role: "status" },
-            "Location routing is off. Buyers see standard prices until your operator connects a trusted country header.",
+            "Buyers see standard prices while country detection is unavailable. Reload this page to check again.",
           ),
         h(
           "p",

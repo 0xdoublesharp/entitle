@@ -10,6 +10,7 @@ import { StripeBilling } from "../src/stripe.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { migrate, createTenant } from "../src/db.ts";
 import { up } from "../src/migrations/008_commerce.ts";
+import { CountryRouting } from "../src/country-routing.ts";
 import { loadConfig } from "../src/config.ts";
 import { PlatformAuth } from "../src/platform-auth.ts";
 import { hash, csrf } from "../src/crypto.ts";
@@ -110,9 +111,10 @@ for (const deploymentMode of ["standalone", "hosted"] as const)
           code: error instanceof AppError ? error.code : "validation",
         });
       });
+      const countries = new CountryRouting(config, app.log);
       await module.commerceAdminRoutes(
         app,
-        () => ({ db, config, tenant, stripe }),
+        () => ({ db, config, tenant, stripe, countries }),
         auth,
       );
       const headers = {

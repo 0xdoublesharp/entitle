@@ -1176,7 +1176,7 @@ test("seller can opt in, preview, and cap regional prices", async () => {
   const regionalPricing = { enabled: false, maxDiscount: 60, products: {}, countries: {}, minimums: {} };
   await mountPanel("commerce", async (_url, init) => {
     if (init?.method === "PUT") writes.push(JSON.parse(String(init.body)));
-    return Response.json({ settings: { regionalPricing }, regionalRouting: true,
+    return Response.json({ settings: { regionalPricing }, regionalRouting: init?.method !== "PUT",
       regions: [{ regional_country: "IN", payments: 1, paid: 349900, currency: "inr", refunded: 0, reviews: 1 }],
       reviewPayments: [{ regional_country: "IN", invoice_id: "in_review" }] });
   }, undefined, true);
@@ -1191,5 +1191,6 @@ test("seller can opt in, preview, and cap regional prices", async () => {
   element<HTMLInputElement>("#regional-enabled").click();
   await input("#regional-settings input[type=number]", "40");
   await submit("#tax-settings");
+  assert.match(element("#regional-settings").textContent!, /Buyers see standard prices/);
   assert.deepEqual(writes, [{ regionalPricing: { ...regionalPricing, enabled: true, maxDiscount: 40 } }]);
 });
