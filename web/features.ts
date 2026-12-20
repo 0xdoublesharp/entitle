@@ -1,3 +1,5 @@
+import { regionalEditor, type RegionReport, type ReviewPayment } from "./regional-pricing.ts";
+import type { RegionalPolicy } from "../packages/shared/regional-pricing.ts";
 import { disclosureLabel, icon, icons } from "./icons.ts";
 import { applicationHref } from "./navigation.ts";
 import {
@@ -311,7 +313,7 @@ const disclosure = (
   );
 
 const panels: Record<string, { title: string; glyph: string }> = {
-  commerce: { title: "Tax settings", glyph: icons.receipt },
+  commerce: { title: "Pricing & tax", glyph: icons.receipt },
   sandbox: { title: "Sandbox", glyph: icons.flask },
   operations: { title: "Operations", glyph: icons.pulse },
   webhooks: { title: "Outgoing webhooks", glyph: icons.webhook },
@@ -484,6 +486,7 @@ export const SellerFeaturePanel = defineComponent({
     const activity = ref<ActivityReport | null>(null);
     const promotions = ref<Promotions | null>();
     const analytics = ref<RevenueAnalytics | null>();
+    const regional = regionalEditor();
     let supportsPromotionSettings = false;
     const activityDays = ref("30");
     const reportDays = ref("30");
@@ -551,9 +554,17 @@ export const SellerFeaturePanel = defineComponent({
       await run(async () => {
         switch (props.page) {
           case "commerce": {
-            const { settings } = await props.api.get<{ settings: Values }>(
-              "/commerce/settings",
-            );
+            const result = await props.api.get<{
+              settings: Values & { regionalPricing?: RegionalPolicy };
+              regionalRouting?: boolean;
+              regions?: RegionReport[];
+              reviewPayments?: ReviewPayment[];
+            }>("/commerce/settings");
+            const { regionalPricing, ...settings } = result.settings;
+            regional.policy.value = regionalPricing;
+            regional.routed.value = !!result.regionalRouting;
+            regional.reports.value = result.regions ?? [];
+            regional.reviews.value = result.reviewPayments ?? [];
             supportsPromotionSettings =
               typeof settings.allowPromotionCodes === "boolean";
             Object.assign(values.value, settings, {
@@ -844,17 +855,20 @@ export const SellerFeaturePanel = defineComponent({
       h("p", "Choose the tax and billing details collected at checkout."),
       form(
         "tax-settings",
-        "Save tax settings",
+        regional.policy.value ? "Save commerce settings" : "Save tax settings",
         [
           check("automaticTax", "Automatic tax"),
           check("collectTaxId", "Collect tax ID"),
           check("collectBillingAddress", "Collect billing address"),
           check("allowPromotionCodes", "Allow promotion codes at checkout"),
+          regional.policy.value && disclosure("regional-settings", "Regional pricing",
+            "Adjust prices by country and preview what buyers will pay.", [regional.render(props.products)]),
         ],
         async () => {
-          await mutate(
+          const saved = await mutate<{ regionalRouting?: boolean }>(
             "/commerce/settings",
             {
+              ...(regional.policy.value ? { regionalPricing: regional.policy.value } : {}),
               automaticTax: values.value.automaticTax,
               collectTaxId: values.value.collectTaxId,
               collectBillingAddress: values.value.collectBillingAddress,
@@ -869,7 +883,8 @@ export const SellerFeaturePanel = defineComponent({
             },
             "PUT",
           );
-          notice.value = "Tax settings saved.";
+          if (saved?.regionalRouting !== undefined) regional.routed.value = saved.regionalRouting;
+          notice.value = regional.policy.value ? "Commerce settings saved." : "Tax settings saved.";
         },
       ),
       disclosure(

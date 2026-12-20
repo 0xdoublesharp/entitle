@@ -46,6 +46,8 @@ export interface BillingSnapshot {
     currency: string;
     paidMinor: number;
     refundedMinor: number;
+    regionalCountry?: string;
+    regionalReview?: boolean;
   }[];
 }
 export interface BillingSource {
@@ -100,9 +102,11 @@ async function writeInvoiceMetrics(
         currency: invoice.currency,
         paid_minor: invoice.paidMinor,
         refunded_minor: invoice.refundedMinor,
+        regional_country: invoice.regionalCountry ?? null,
+        regional_review: Number(!!invoice.regionalReview),
       })))
       .onConflict(["tenant_id", "invoice_id"])
-      .merge(["currency", "paid_minor", "refunded_minor"]);
+      .merge(["currency", "paid_minor", "refunded_minor", "regional_country", "regional_review"]);
     turn?.work();
   }
 }
@@ -200,11 +204,21 @@ export class Billing {
         }
         const plans = new Map<string, Plan>();
         const priceIds = [...new Set(s.grants.map((grant) => grant.priceId))];
+        if (!priceIds.length && s.oneTimeSession?.priceId) priceIds.push(s.oneTimeSession.priceId);
         for (let i = 0; i < priceIds.length; i += billingBatchSize) {
           const query = tx<Plan>("plans").where({ tenant_id: this.licensing.tenant.id })
             .whereIn("stripe_price_id", priceIds.slice(i, i + billingBatchSize));
           const rows = turn ? await turn.rows<Plan>(query) : await query;
           for (const plan of rows) plans.set(plan.stripe_price_id, plan);
+          const missing = priceIds.slice(i, i + billingBatchSize).filter((id) => !plans.has(id));
+          if (missing.length) {
+            const aliases = tx("regional_prices as r").join("plans as p", function () {
+              this.on("p.tenant_id", "r.tenant_id").andOn("p.id", "r.plan_id");
+            }).where("r.tenant_id", this.licensing.tenant.id).whereIn("r.id", missing)
+              .select("p.*", "r.id as regionalId");
+            const mapped = turn ? await turn.rows<Plan & { regionalId: string }>(aliases) : await aliases;
+            for (const plan of mapped) plans.set(plan.regionalId, plan);
+          }
         }
         turn?.work(s.grants.length);
         const paid = s.grants.filter(
@@ -231,9 +245,7 @@ export class Billing {
           // A paid Checkout may precede complete charge evidence. Leave that
           // event retryable and never clear an existing dispute on an empty read.
           const expected = checkout?.paymentStatus === "paid" && checkout.priceId &&
-            (checkout.amountTotal ?? 0) > 0 && await tx("plans").where({
-              tenant_id: this.licensing.tenant.id, stripe_price_id: checkout.priceId,
-            }).first("id");
+            (checkout.amountTotal ?? 0) > 0 && plans.has(checkout.priceId);
           check(!l && !expected, 502, "billing_payment_incomplete", "The Stripe payment is not fully captured.");
         }
         const first = paid.find((g) => g.periodEnd > g.periodStart);

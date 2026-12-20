@@ -45,6 +45,7 @@ import {
 import { frameworks, validateFrameworkConfig, type Framework } from "./frameworks.ts";
 import { bundleProductIdsSchema, bundleRulesSchema, validateBundleRules } from "./bundle-offers.ts";
 import { LIFETIME_PAID_THROUGH } from "./licensing.ts";
+import { regionalPolicySchema } from "./regional-pricing.ts";
 import { releaseChannelSchema } from "./release-channels.ts";
 
 const uuid = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
@@ -108,6 +109,9 @@ const shapes = {
       features: text.nullable().default(null),
     })
     .strict(),
+  regional_prices: z.object({
+    ...own, plan_id: uuid, currency, unit_amount: number.positive().max(99999999),
+  }).strict(),
   bundle_collections: z.object({
     ...own,
     id: uuid,
@@ -282,6 +286,8 @@ const shapes = {
       currency,
       paid_minor: number,
       refunded_minor: number,
+      regional_country: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+      regional_review: flag.default(0),
     })
     .strict(),
   download_metrics: z
@@ -340,6 +346,9 @@ const tenantShape = z
     collect_tax_id: flag,
     collect_billing_address: flag,
     allow_promotion_codes: flag.default(0),
+    regional_pricing: text.refine((value) => {
+      try { return regionalPolicySchema.safeParse(JSON.parse(value)).success; } catch { return false; }
+    }).nullable().default(null),
   })
   .strict();
 const blobShape = z
@@ -364,7 +373,7 @@ const schema = z
         Object.fromEntries(
           tableNames.map((name) => {
             const entries = z.array(shapes[name]).max(100000);
-            return [name, name.startsWith("bundle_") ? entries.default([]) : entries];
+            return [name, name.startsWith("bundle_") || name === "regional_prices" ? entries.default([]) : entries];
           }),
         ),
       )
@@ -583,6 +592,10 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
     catalog.collections.set(String(collection.id), products.data);
   }
   const bundlePrices = new Set(manifest.tables.plans.map((row) => row.stripe_price_id));
+  for (const row of manifest.tables.regional_prices) {
+    valid(find("plans", row.plan_id) && !bundlePrices.has(row.id));
+    bundlePrices.add(row.id);
+  }
   const offerSlugs = new Set<string>();
   for (const offer of manifest.tables.bundle_offers) {
     const offerSlug = String(offer.slug);
@@ -1699,6 +1712,7 @@ export async function importPortability(
           collect_tax_id: source.collect_tax_id,
           collect_billing_address: source.collect_billing_address,
           allow_promotion_codes: source.allow_promotion_codes,
+          regional_pricing: source.regional_pricing,
           stripe_account_id: null,
           stripe_status: "platform",
           exempt: 1,

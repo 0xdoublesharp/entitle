@@ -1,3 +1,4 @@
+import { countryConflict, marketSignals, regionalMetrics } from "./regional-pricing.ts";
 import type Stripe from "stripe";
 import type { StripeBilling } from "./stripe.ts";
 import { appliedInvoiceCredit, creditInvoiceTotal, merchantInvoiceLine, oneTimeTarget, settleMerchantGrants, type MerchantGrantCredit } from "./stripe.ts";
@@ -21,13 +22,14 @@ interface Invoice {
   creditTotal: number; readLines: boolean; prorationInvoice: boolean;
 }
 interface Payment { id: string; intent: string | null; charge: string | null }
-interface Charge { id: string; paid: boolean; refunded: number; disputed: boolean }
+interface Charge { review?: boolean; id: string; paid: boolean; refunded: number; disputed: boolean }
 type SnapshotPhase = "subscription" | "customer" | "invoices" | "invoice" |
   "payments" | "payment" | "charges" | "direct-charge" | "charge" | "disputes" |
   "balances" | "lines" | "refresh-subscription" | "refresh-customer" | "done";
 interface SnapshotState {
   version: 3; subscriptionId: string; revision: number; identity: string; phase: SnapshotPhase;
   customerId: string; email: string; billingStatus: string;
+  regionalCountry?: string | undefined; review?: boolean;
   renewLicenseId?: string | undefined;
   invoicePage: Invoice[]; invoiceIndex: number; invoiceCursor: string | null;
   invoiceNext: string | null; invoiceMore: boolean;
@@ -39,8 +41,8 @@ interface SnapshotState {
   balanceCursor: string | null; appliedCredit: number; settled: boolean;
   suspended: boolean; fullyRefunded: boolean;
 }
-const charge = (value: Stripe.Charge): Charge => ({
-  id: value.id, paid: value.paid, refunded: value.amount_refunded, disputed: value.disputed,
+const charge = (value: Stripe.Charge, country?: string): Charge => ({
+  review: countryConflict(country, marketSignals(value)), id: value.id, paid: value.paid, refunded: value.amount_refunded, disputed: value.disputed,
 });
 const cursor = (value: string | null) => value ? { starting_after: value } : {};
 function nextPage<T extends { id: string }>(page: Stripe.ApiList<T>) {
@@ -52,6 +54,7 @@ interface OneTimeState {
   version: 3; target: string; revision: number; identity: string;
   phase: "session" | "customer" | "intent" | "charges" | "disputes" | "done";
   customerId: string; email: string; intentId?: string | undefined; priceId?: string | undefined;
+  regionalCountry?: string | undefined; review?: boolean;
   renewLicenseId?: string | undefined; currency: string;
   checkout?: CheckoutEvidence;
   paid: number; refunded: number; paidAt: number; suspended: boolean;
@@ -88,6 +91,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         check(session.id === sessionId && session.mode === "payment", 502, "billing_mismatch", "Billing snapshot mismatch.");
         state.checkout = checkoutEvidence(session, checkoutAccount(source));
         state.customerId = providerId(session.customer) ?? "";
+        state.regionalCountry = session.metadata?.regional_country;
         state.renewLicenseId = session.metadata?.renew_license_id || undefined;
         if (session.payment_status === "paid" && (session.amount_total ?? 0) > 0) {
           state.intentId = providerId(session.payment_intent);
@@ -147,6 +151,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
             await turn?.reset(slot);
             check(false, 502, "billing_mismatch", "The captured charge does not match Checkout.");
           }
+          state.review ||= countryConflict(state.regionalCountry, marketSignals(charge));
           state.paid += charge.amount_captured;
           state.refunded += Math.min(charge.amount_captured, charge.amount_refunded);
           const paidAt = charge.created * 1000;
@@ -191,6 +196,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
             periodEnd: LIFETIME_PAID_THROUGH, paidAt: state.paidAt, settled,
           }] : [],
           invoices: settled ? [{
+            ...regionalMetrics(state.regionalCountry, !!state.review),
             invoiceId, currency: state.currency, paidMinor: state.paid, refundedMinor: state.refunded,
           }] : [],
         };
@@ -232,6 +238,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
         const sub = await read((options) => source.stripe.subscriptions.retrieve(subscriptionId, {}, options));
         state.customerId = providerId(sub.customer)!;
         state.billingStatus = sub.status;
+        state.regionalCountry = sub.metadata?.regional_country;
         state.renewLicenseId = sub.metadata?.renew_license_id || undefined;
         state.phase = state.phase === "subscription" ? "customer" : "refresh-customer";
         break;
@@ -267,6 +274,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
         } else if (invoice.amount > 0) {
           state.settled = true;
           state.paymentCursor = null;
+          state.review = false;
           state.refunded = 0;
           state.phase = "payments";
         } else if (invoice.creditTotal > 0) {
@@ -303,6 +311,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
           } else {
             state.fullyRefunded ||= state.refunded >= invoice!.amount;
             facts.push({ kind: "invoices", id: invoice!.id, value: {
+              ...regionalMetrics(state.regionalCountry, !!state.review),
               invoiceId: invoice!.id, currency: invoice!.currency,
               paidMinor: invoice!.amount, refundedMinor: Math.min(invoice!.amount, state.refunded),
             } });
@@ -321,14 +330,14 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
         }, options));
         state.chargeNext = nextPage(page);
         state.chargeMore = page.has_more;
-        state.chargePage = page.data.map(charge);
+        state.chargePage = page.data.map((value) => charge(value, state.regionalCountry));
         state.chargeIndex = 0;
         state.phase = "charge";
         break;
       }
       case "direct-charge": {
         const selected = await read((options) => source.stripe.charges.retrieve(payment!.charge!, {}, options));
-        state.chargePage = [charge(selected)];
+        state.chargePage = [charge(selected, state.regionalCountry)];
         state.chargeIndex = 0;
         state.chargeMore = false;
         state.phase = "charge";
@@ -347,6 +356,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
           const seen = hash(JSON.stringify([invoice!.id, selected.id]));
           if (!selected.paid || await turn.fact(slot, "seen-charge", seen)) state.chargeIndex++;
           else {
+            state.review ||= !!selected.review;
             state.refunded += selected.refunded;
             facts.push({ kind: "seen-charge", id: seen, value: true });
             if (selected.disputed) {

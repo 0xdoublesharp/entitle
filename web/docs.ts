@@ -979,6 +979,9 @@ export function publicDocs(
           paragraph(
             "The workspace customer page provides purchase and account flows. An independent storefront can use GET /catalog for Entitle plan IDs and POST /checkout with planId, email and uiMode. The server resolves the price, merchant, tax settings and return URL.",
           ),
+          paragraph(
+            "In Pricing & tax, enable regional prices and preview country discounts. When a catalog plan includes regional pricing, send regional.revision as regionalQuote. To apply a promotion, display the standard amount and currency and omit the quote. If the price changes, reload the catalog for review. Regional Elements checkouts require a Billing Address Element for the offer country.",
+          ),
           code(
             "HTTP / Stripe-hosted Checkout",
             `POST ${base}/checkout\nContent-Type: application/json\n\n{\n  "planId": "PLAN_ID_FROM_CATALOG",\n  "email": "buyer@example.com",\n  "uiMode": "hosted"\n}`,

@@ -25,6 +25,9 @@ a present empty string; omit optional price/account IDs until configured.
 | `STANDALONE_OWNER_EMAIL`    | Empty                           | Required in standalone production; normalized email allowed to sign in as owner.                                        |
 | `APP_SECRET`                | Required                        | Exactly 64 hexadecimal characters. Protect and back up for encrypted retry/outbox state.                                |
 | `OPERATOR_TOKEN`            | Required                        | At least 32 random characters; independent from seller keys and `APP_SECRET`. The published placeholder is rejected.     |
+| `PPP_LOCATION` | `auto` | [Country detection](#regional-price-routing) for opted-in sellers. Choose `auto`, `local`, `header` or `off`. |
+| `PPP_MMDB_PATH` | Unset | Operator-managed Country MMDB file. Disables automatic downloads in local mode. |
+| `PPP_COUNTRY_HEADER` | Disabled | Name of a country header overwritten by a trusted geolocation proxy. Requires `TRUST_PROXY`. |
 | `TRUST_PROXY`               | Disabled                        | Required in production. Comma-separated exact addresses, CIDR subnets with a nonzero prefix, or `loopback`, `linklocal` and `uniquelocal`. `true` and `/0` ranges are refused. |
 | `PRIVILEGED_AUTH_POLICY`    | `hardware`                      | `hardware` or `passkey`; which keys approve API-key changes, browser releases, trusted publishers and workspace removal. Other values fail at startup. |
 | `DEVELOPMENT_HOST_SUFFIXES` | Empty                           | Comma-separated explicit host/suffix exemptions for site seat accounting. Exact or dot-delimited matching.              |
@@ -314,3 +317,56 @@ production service configuration.
 each operator-enabled CI provider. GitHub Actions is enabled by default. See
 [OIDC publishing](oidc-publishing.md#gitlab-and-other-providers) for configuration
 and the seller trust rules required before any CI identity can publish.
+
+## Regional price routing
+
+Sellers opt in under **Regional pricing**. With the default `PPP_LOCATION=auto`,
+Entitle uses local detection unless you configure `PPP_COUNTRY_HEADER`.
+Choose `local` to ignore country headers, or `off` to use standard prices
+across all workspaces.
+
+### Local lookup
+
+Each API process loads one IPv4 and IPv6 database when regional pricing is
+first used. It looks up the buyer's IP locally for the catalog and checks
+it again when the buyer submits a regional quote. No buyer IP goes to the
+database publisher.
+
+- The default source is [IP Location DB user-country](https://github.com/sapics/ip-location-db)
+  (PDDL). Allow HTTPS downloads from GitHub Releases and its asset hosts.
+  Entitle downloads about 8 MB in the background, verifies the published
+  SHA-256 checksum, then atomically replaces `WORK_DIR/user-country.cache`.
+  Keep that directory writable and persistent. Active installations check
+  for updates on first use after 24 hours. Failed downloads retry on use
+  after an hour.
+- For offline use, set `PPP_MMDB_PATH` to a readable combined Country MMDB
+  such as MaxMind GeoLite2 Country. Mount its directory read-only and replace
+  the file atomically using your own updater. Entitle checks on use once
+  per hour. The file must be at most 32 MiB and contain `country.iso_code`.
+- While the first download runs or the buyer's country is unknown, the
+  catalog shows standard prices. A failed update keeps the previous database
+  until 30 days after its build date. If a quoted country changes or becomes
+  unavailable, checkout asks the buyer to review the price again.
+
+### Proxy setup
+
+For either source, trust only the actual reverse proxies in `TRUST_PROXY`.
+Ensure the last trusted hop supplies the buyer's IP in `X-Forwarded-For`
+on both catalog and checkout requests. If nginx sits behind another proxy,
+configure `ENTITLE_TRUSTED_PROXY_CIDRS` for those upstream addresses. Keep
+the catalog out of shared caches. A storefront calling Entitle server-side
+must preserve the buyer's address through a trusted path.
+
+For an existing geolocation proxy, set `PPP_LOCATION=header` and
+`PPP_COUNTRY_HEADER=X-Entitle-Country` or your proxy's equivalent. Strip
+incoming copies and overwrite the header with one uppercase ISO 3166-1
+alpha-2 value such as `IN`. Block direct access to the origin. Missing or
+invalid headers yield standard prices without consulting the local database.
+
+Verify that spoofed headers cannot affect the catalog, that a request from
+a supported market shows the seller preview price, and that an unknown
+country shows the standard price. In a Stripe sandbox, exercise both Checkout modes,
+the seller's enabled currencies, minimum charges, tax settings, renewals and
+refunds. For India, check [Stripe's recurring payment requirements](https://docs.stripe.com/india-recurring-payments?integration=subscriptions)
+for the payment methods you offer. Keep price switching disabled in any
+customer portal that would expose regional prices outside Entitle.

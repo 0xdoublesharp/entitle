@@ -170,7 +170,7 @@ Prefix `/api/v1/tenants/:tenant`:
 | Method   | Route                                            | Input / behavior                                                                                                                      |
 | -------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
 | GET      | /catalog                                         | Tenant name, `allowPromotionCodes`, products, and unarchived plans with `id`, `name`, `site_allowance`, `unit_amount` (minor units), `currency`, and `billing_interval` (`month`, `year`, `lifetime`, or null for older plans). `offers` contains published bundles. |
-| POST     | /checkout                                        | `{planId,email,uiMode?,promotionCode?,renewLicenseId?}`. `uiMode` is `hosted` or `elements`. The server resolves the price and account. Existing customers must sign in. |
+| POST     | /checkout                                        | `{planId,email,uiMode?,regionalQuote?,promotionCode?,renewLicenseId?}`. `uiMode` is `hosted` or `elements`. The server resolves the price and account. Existing customers must sign in. |
 | POST     | /bundle-offers/:id/checkout                      | `{revision,requestId,productIds,email,uiMode?}`. Starts fixed-price checkout for selected bundle products. |
 | POST     | /activate                                        | `{key,installationId,siteUrl?,installationLabel?,product}`; stable installation ID, transactional allowance, retry returns same token |
 | GET      | /activation                                      | Installation bearer token; current entitlement and billing status                                                                     |
@@ -203,6 +203,20 @@ behind the same IP share this status ceiling. Other installation-token routes
 retain their separate per-installation route budgets and share a wider admission
 ceiling of 1,000 requests per minute per IP. IPv6 addresses in the same `/64`
 share an IP budget. Rate-limit responses use HTTP 429 and include `Retry-After`.
+
+When a plan includes `regional`, its displayed amount and currency are regional.
+Pass `regional.revision` as `regionalQuote` to purchase that offer. To use
+the standard offer, show `regional.standardAmount` and `regional.standardCurrency`
+and omit the quote. Only the standard offer accepts promotion codes. The
+server resolves the country independently for each request. On
+`409 regional_price_changed`, reload the catalog and ask the buyer to review
+the new price. On `regional_address` or `regional_price_unavailable`, offer
+the standard price explicitly. Never automatically retry at a higher amount.
+The same fields work with the CLI and MCP `checkout-create` operation.
+
+For a regional Elements response, use `regionalCountry` as the default
+billing country. Mount `createBillingAddressElement()` alongside the Payment
+Element and check the completed address matches the offer before confirmation.
 
 Hosted checkout returns `{url}`. Elements returns `{uiMode:"elements",clientSecret,publishableKey,stripeAccount,returnUrl}`. Initialize the official Stripe.js loader with that publishable key and `stripeAccount`, then `initCheckoutElementsSdk({clientSecret,elementsOptions:{appearance:...}})`. Mount the Payment Element, load actions, display Stripe's canonical total and confirm through Stripe. Keep secrets only in memory. Neither a successful confirmation nor the return URL grants entitlement. Card details go directly to Stripe. See [Elements design](architecture.md#checkout-and-billing).
 
@@ -476,7 +490,7 @@ All paths below are relative to `/api/v1/tenants/:tenant/seller`.
 | GET       | `/sandbox`                        | Server-confirmed environment and Stripe-test availability                                    |
 | POST      | `/sandbox`                        | `{mode:'fixture'\|'stripe'}`; one isolated child workspace, immutable mode |
 | POST      | `/sandbox/purchase`               | `{planId}`; fixture child only, delivery to the verified seller's email                      |
-| GET / PUT | `/commerce/settings`              | `automaticTax`, `collectTaxId`, `collectBillingAddress`, and `allowPromotionCodes`. `allowPromotionCodes` is optional on PUT. |
+| GET / PUT | `/commerce/settings`              | `automaticTax`, `collectTaxId`, `collectBillingAddress`, `allowPromotionCodes` and `regionalPricing`. Omitted promotion and regional settings are preserved on PUT. |
 | PUT       | `/commerce/products/:id/tax-code` | `{taxCode:null\|'txcd_########'}` on the seller's Stripe product         |
 | GET       | `/operations`                     | Basic queue, storage, byte/read counters, persisted alerts and settings                      |
 | GET       | `/operations/activity?days=30`     | Core reporting; 1-365 UTC calendar days of job cohorts and the latest 50 email job results, scoped to the workspace |
@@ -488,6 +502,29 @@ All paths below are relative to `/api/v1/tenants/:tenant/seller`.
 | DELETE    | `/webhooks/:id`                   | Disables endpoint and cancels queued deliveries                                              |
 | POST      | `/webhook-deliveries/:id/retry`   | `{}`; retries a failed delivery using its 64-character hashed ID                             |
 | POST      | `/platform/checkout`              | `{tier?:'starter'\|'pro'}`; optional tier defaults to `starter`; server-selected platform price                  |
+
+The owner can update `regionalPricing` with the tax settings, including via
+`commerce-settings-update` in the CLI and MCP. Send the complete policy when
+changing it. This example uses an illustrative fixed exchange rate.
+
+```json
+{
+  "enabled": true,
+  "maxDiscount": 60,
+  "minimums": { "usd": 500 },
+  "countries": { "IN": { "base": "usd", "currency": "inr", "rate": 87 }, "BR": { "discount": 40 } },
+  "products": {}
+}
+```
+
+Minimums use integer minor units. Product UUIDs map to maximum discount
+percentages. Discounts are whole numbers from 0 to 90. Country overrides
+accept a discount, a complete fixed conversion (up to six decimal places),
+or both. `regionalRouting` reports whether country detection is configured.
+For an enabled local policy it stays false until a usable database is loaded.
+GET also includes
+`regions` for reconciled payment counts, paid and refunded minor units and
+review counts by country and currency. `reviewPayments` includes up to 25 flagged Stripe invoice or PaymentIntent IDs. See [regional pricing](seller-guide.md#offer-regional-pricing).
 
 Operations mutations accept `operations:write` API keys and reads use `read`. That scope can create and rotate endpoint signing secrets, which are returned once; grant it only to trusted automation.
 Commerce and sandbox management require interactive owner sessions. A sandbox

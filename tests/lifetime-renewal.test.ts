@@ -271,7 +271,7 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
     currency: "usd",
     amount_total: 29900,
     payment_intent: "pi_life",
-    metadata: { renew_license_id: id },
+    metadata: { renew_license_id: id, regional_country: "IN" },
     line_items: {
       data: [{ id: "li_life", price: { id: "price_life" } }],
       has_more: false,
@@ -279,6 +279,8 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
   };
   const charge = {
     id: "ch_life",
+    billing_details: { address: { country: "IN" } },
+    payment_method_details: { card: { country: "US" } },
     currency: "usd",
     presentment_details: { presentment_currency: "cad", presentment_amount: 39600 },
     paid: true,
@@ -423,6 +425,9 @@ test("Stripe payment Checkout and bounded worker reconcile captured cash, disput
     assert.fail("event did not finish after restarting each bounded turn");
   };
   await process(event("checkout.session.completed", session.id));
+  const regionalPayment = await db("invoice_metrics").where({ invoice_id: "pi_life" }).first();
+  assert.equal(regionalPayment.regional_country, "IN");
+  assert.equal(regionalPayment.regional_review, 0);
   assert.equal(
     (await db("licenses").where({ id }).first()).paid_through,
     lifetime,

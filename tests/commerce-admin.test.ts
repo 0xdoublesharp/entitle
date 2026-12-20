@@ -1,3 +1,4 @@
+import { defaultRegionalPolicy } from "../packages/shared/regional-pricing.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
@@ -9,6 +10,7 @@ import { StripeBilling } from "../src/stripe.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { migrate, createTenant } from "../src/db.ts";
 import { up } from "../src/migrations/008_commerce.ts";
+import { CountryRouting } from "../src/country-routing.ts";
 import { loadConfig } from "../src/config.ts";
 import { PlatformAuth } from "../src/platform-auth.ts";
 import { hash, csrf } from "../src/crypto.ts";
@@ -109,9 +111,10 @@ for (const deploymentMode of ["standalone", "hosted"] as const)
           code: error instanceof AppError ? error.code : "validation",
         });
       });
+      const countries = new CountryRouting(config, app.log);
       await module.commerceAdminRoutes(
         app,
-        () => ({ db, config, tenant, stripe }),
+        () => ({ db, config, tenant, stripe, countries }),
         auth,
       );
       const headers = {
@@ -182,10 +185,18 @@ for (const deploymentMode of ["standalone", "hosted"] as const)
         payload,
       });
       assert.equal(response.statusCode, 200, response.body);
-      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false });
+      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false, regionalPricing: defaultRegionalPolicy() });
       assert.equal(response.json().features.tax, true);
+      await db("invoice_metrics").insert(["primary", "other"].map((tenant_id) => ({
+        tenant_id, invoice_id: "in_" + tenant_id, currency: "inr", paid_minor: 349900,
+        refunded_minor: 1000, regional_country: "IN", regional_review: 1,
+      })));
       response = await app.inject({ url: "/commerce/settings", headers });
-      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false });
+      assert.deepEqual(response.json().reviewPayments, [{ regional_country: "IN", invoice_id: "in_primary" }]);
+      assert.equal(response.json().regions.length, 1);
+      assert.equal(Number(response.json().regions[0].paid), 349900);
+      assert.equal(Number(response.json().regions[0].refunded), 1000);
+      assert.deepEqual(response.json().settings, { ...payload, allowPromotionCodes: false, regionalPricing: defaultRegionalPolicy() });
       assert.equal(response.json().features.automations, true);
       assert.equal(response.body.includes(config.secret), false);
       assert.equal(response.body.includes("stripeSecret"), false);

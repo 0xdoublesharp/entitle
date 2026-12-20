@@ -5296,3 +5296,42 @@ td button {
     padding: 6px 12px;
   }
 }
+
+.regional-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 16px 0;
+}
+.regional-choice input {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+}
+#tax-settings > details, .regional-settings, .regional-settings > p,
+.regional-settings > details, .regional-preview {
+  grid-column: 1 / -1;
+}
+.regional-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 14px;
+  align-items: end;
+}
+.regional-settings summary {
+  cursor: pointer;
+  padding: 10px 0;
+}
+.regional-preview {
+  background: #f3f8f6;
+  border-radius: 8px;
+  padding: 16px;
+}
+.regional-preview p {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}

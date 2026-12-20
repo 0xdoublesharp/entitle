@@ -164,6 +164,8 @@ test("licensing and growth operations work through CLI and MCP over HTTP", async
           collectTaxId: false,
           collectBillingAddress: true,
           allowPromotionCodes: true,
+          regionalPricing: { enabled: true, maxDiscount: 60, minimums: { usd: 500 },
+            countries: { IN: { discount: 50 } }, products: {} },
         };
         const timing = { expiresAt: 1893456000000, siteAllowance: 5 };
         const checkout = {
@@ -223,6 +225,7 @@ test("licensing and growth operations work through CLI and MCP over HTTP", async
             { ...checkout, promotionCode: "SAVE-20_24" },
           ],
           ["checkout-create", buyer, "POST", `${tenant}/checkout`, buyer],
+          ["checkout-create", { ...buyer, regionalQuote: "revision" }, "POST", `${tenant}/checkout`, { ...buyer, regionalQuote: "revision" }],
           [
             "commerce-settings-update",
             { settings },

@@ -1,3 +1,4 @@
+import { checkBasePrice } from "./regional-stripe.ts";
 import { Readable, Transform, PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
@@ -411,7 +412,7 @@ export async function sellerRoutes(
           },
           stripe.options(),
         )) {
-          if (!isSupportedPlanPrice(p)) continue;
+          if (!isSupportedPlanPrice(p) || p.metadata?.entitle_regional_plan) continue;
           prices.push({
             id: p.id,
             productName:
@@ -648,6 +649,7 @@ export async function sellerRoutes(
           });
       else await tx("products").insert(product);
       for (const plan of plans) {
+        await checkBasePrice(tx, tenant.id, plan.priceId);
         const bundle = await tx("bundle_offers")
           .where({ tenant_id: tenant.id, stripe_price_id: plan.priceId })
           .first("id");

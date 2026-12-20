@@ -397,10 +397,16 @@ test("tenant transfer reads archives from before bundle tables existed", async (
 
 test("tenant export imports paid rights and encrypted token/key email into fresh standalone", async (t) => {
   const f = await fixture(t);
+  const regional_pricing = JSON.stringify({ enabled: true, maxDiscount: 50, countries: {}, products: {}, minimums: {} });
+  await f.db("tenants").where({ id: f.tenant.id }).update({ regional_pricing });
+  await f.db("regional_prices").insert({ tenant_id: f.tenant.id, plan_id: f.plan,
+    id: "price_legacy_regional", unit_amount: 2500, currency: "usd" });
   const exported = await f.bundle();
   const result = await importPortability(f.options(exported.directory));
   assert.equal(result.tenant.id, "primary");
   assert.equal(result.tenant.slug, f.tenant.slug);
+  assert.equal(result.tenant.regional_pricing, regional_pricing);
+  assert.equal((await f.destination("regional_prices").where({ tenant_id: "primary", id: "price_legacy_regional" }).first()).plan_id, f.plan);
   assert.equal(result.requiresReconciliation, true);
   assert.equal((await f.destination("licenses").first()).key_hash, hash(f.key));
   const installation = await f.destination("installations").first();

@@ -148,6 +148,8 @@ test("seller settings, lifetime prices, and promotion summaries reach the buyer 
     DEPLOYMENT_MODE: "standalone",
     APP_SECRET: "22".repeat(32),
     OPERATOR_TOKEN: "x".repeat(32),
+    TRUST_PROXY: "loopback",
+    PPP_COUNTRY_HEADER: "x-entitle-country",
     STANDALONE_OWNER_EMAIL: "owner@example.test",
     DATA_DIR: root,
     STRIPE_SECRET_KEY: "sk_test_fixture",
@@ -326,6 +328,31 @@ test("seller settings, lifetime prices, and promotion summaries reach the buyer 
   const catalog = (await app.inject({ url: `${api}/catalog` })).json();
   assert.equal(catalog.products[0].plans[0].billing_interval, "lifetime");
   assert.equal(catalog.products[0].plans[0].unit_amount, 29900);
+  const regionalPricing = {
+    enabled: true, maxDiscount: 60, minimums: { usd: 100 },
+    countries: { IN: { base: "usd", currency: "inr", rate: 85 } },
+    products: {},
+  };
+  response = await app.inject({ method: "PUT", url: settings, headers: settingsHeaders,
+    payload: { ...tax, regionalPricing } });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json().settings.regionalPricing, regionalPricing);
+  const geo = { "x-forwarded-for": "203.0.113.1", "x-entitle-country": "IN" };
+  const localized = await app.inject({ url: api + "/catalog", headers: geo });
+  const india = localized.json().products[0].plans[0];
+  assert.equal(india.currency, "inr");
+  assert.equal(india.unit_amount, 1019900);
+  assert.equal(india.regional.country, "IN");
+  assert.equal(india.id, catalog.products[0].plans[0].id);
+  assert.match(localized.headers["cache-control"] as string, /no-store/);
+  for (const remoteAddress of ["198.51.100.1", "203.0.113.3"]) {
+    const direct = await app.inject({ url: api + "/catalog", headers: geo, remoteAddress });
+    assert.equal(direct.json().products[0].plans[0].unit_amount, 29900);
+  }
+  response = await app.inject({ method: "POST", url: api + "/checkout", headers: geo,
+    payload: { planId: india.id, email: "user@example.org", regionalQuote: "stale" } });
+  assert.equal(response.statusCode, 409, response.body);
+  assert.equal(response.json().error.code, "regional_price_changed");
   config.localBilling = true;
   response = await app.inject({ url: `${seller}/prices`, headers });
   assert.equal(response.statusCode, 200, response.body);

@@ -45,7 +45,9 @@ import type {
   PlanPricing,
 } from "./checkout.ts";
 
-type CatalogPlan = Plan & PlanPricing;
+type CatalogPlan = Plan & PlanPricing & {
+  regional?: { country: string; revision: string; standardAmount: number; standardCurrency: string };
+};
 type CatalogProduct = Omit<Product, "plans"> & { plans: CatalogPlan[] };
 type CheckoutPurchase = {
   path: string;
@@ -274,6 +276,10 @@ export function mountCustomerApp(
               product.id === renewingLicense.value.product_id),
         ),
       );
+      const standardPrice = ref(false);
+      const market = computed(() => checkoutProducts.value.flatMap((p) => p.plans)
+        .find((p) => p.id === selectedPlan.value)?.regional);
+      const useRegional = computed(() => !!market.value && !standardPrice.value);
       const selectRenewal = (license: License) => {
         const product = renewalProduct(license);
         if (!product) return;
@@ -528,6 +534,7 @@ export function mountCustomerApp(
               if (
                 failure.code === "bundle_offer_changed" ||
                 failure.code === "plan_archived" ||
+                failure.code === "regional_price_changed" ||
                 failure.code === "not_found"
               ) {
                 await fetchCatalog();
@@ -558,6 +565,7 @@ export function mountCustomerApp(
               result,
               document.getElementById("stripe-payment")!,
               purchase.email,
+              document.getElementById("stripe-billing")!,
             );
           }
         });
@@ -580,9 +588,10 @@ export function mountCustomerApp(
               : `${renewal} Manage or cancel your subscription from your account billing page.`,
           body: {
             planId: plan.id,
+            ...(useRegional.value ? { regionalQuote: plan.regional!.revision } : {}),
             email: address,
             uiMode: "elements",
-            ...(promo ? { promotionCode: promo } : {}),
+            ...(promo && !useRegional.value ? { promotionCode: promo } : {}),
             ...(renewingLicense.value
               ? { renewLicenseId: renewLicenseId.value }
               : {}),
@@ -781,6 +790,7 @@ export function mountCustomerApp(
                     },
                   },
                   [
+                    h("div", { id: "stripe-billing", "aria-label": "Billing address" }),
                     h("div", {
                       id: "stripe-payment",
                       class: "payment-element",
@@ -1684,7 +1694,9 @@ export function mountCustomerApp(
                                         "div",
                                         { class: "plans-grid" },
                                         product.plans.map((plan) => {
-                                          const price = planPrice(plan);
+                                          const price = planPrice(standardPrice.value && plan.regional
+                                            ? { ...plan, currency: plan.regional.standardCurrency, unit_amount: plan.regional.standardAmount }
+                                            : plan);
                                           return h(
                                             "label",
                                             {
@@ -1753,6 +1765,18 @@ export function mountCustomerApp(
                                     ],
                                   ),
                                 ),
+                                market.value && h("label", { class: "regional-choice" }, [
+                                  h("input", {
+                                    type: "checkbox", id: "regional-price", checked: useRegional.value,
+                                    disabled: checkoutOpen.value,
+                                    onChange: (event: Event) => {
+                                      standardPrice.value = !(event.target as HTMLInputElement).checked;
+                                    },
+                                  }),
+                                  "Use regional pricing for " + new Intl.DisplayNames(["en"], { type: "region" }).of(market.value.country) +
+                                  ". Choose this if your billing address is here. Uncheck for the standard price" +
+                                  (allowPromotionCodes.value ? " and promotion codes." : "."),
+                                ]),
                                 h("div", { class: "checkout-bar" }, [
                                   h("div", { class: "checkout-email" }, [
                                     h(
@@ -1776,7 +1800,7 @@ export function mountCustomerApp(
                                       },
                                     }),
                                   ]),
-                                  (allowPromotionCodes.value ||
+                                  !useRegional.value && (allowPromotionCodes.value ||
                                     prefilledPromotionCode) &&
                                     h("div", { class: "checkout-email" }, [
                                       h(

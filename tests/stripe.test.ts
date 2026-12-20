@@ -18,6 +18,7 @@ const requests: {
   version: string | undefined;
   account: string | undefined;
 }[] = [];
+let regional = false;
 let refund = 0,
   disputeStatus = "won",
   invoicePaid = true,
@@ -66,7 +67,7 @@ const server = createServer(async (req, res) => {
   } else if (url.pathname === "/v1/checkout/sessions")
     data = { id: "cs_1", url: "https://checkout.stripe.com/c/pay/local" };
   else if (url.pathname === "/v1/subscriptions/sub_1")
-    data = { id: "sub_1", customer: "cus_1", status: "active" };
+    data = { id: "sub_1", customer: "cus_1", status: "active", ...(regional ? { metadata: { regional_country: "IN" } } : {}) };
   else if (url.pathname === "/v1/customers/cus_1")
     data = { id: "cus_1", email: "owner@example.test" };
   else if (url.pathname === "/v1/invoices") data = list([
@@ -153,6 +154,8 @@ const server = createServer(async (req, res) => {
       id: "ch_1",
       customer: "cus_1",
       paid: true,
+      billing_details: { address: { country: "CA" } },
+      payment_method_details: { card: { country: "US" } },
       amount: 10000,
       amount_refunded: refund,
       refunded: refund === 10000,
@@ -207,6 +210,7 @@ after(async () => {
 beforeEach(async () => {
   await reset(db);
   requests.length = 0;
+  regional = false;
   refund = 0;
   invoicePaid = true;
   disputeStatus = "won";
@@ -311,4 +315,19 @@ test("concurrent first checkout creates one billing customer before payment and 
   assert.equal(customerCreates, 1);
   assert.equal((await db("customers")).length, 1);
   assert.equal((await db("licenses")).length, 0);
+});
+
+test("regional mismatch flags survive direct and worker reconciliation without withholding paid rights", async () => {
+  regional = true;
+  assert.equal((await adapter.snapshot("sub_1")).invoices?.[0]?.regionalReview, true);
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert({ ...plan, stripe_price_id: "price_original" });
+  await db("regional_prices").insert({ tenant_id: "primary", plan_id: plan.id, id: "price_one", currency: "usd", unit_amount: 10000 });
+  const billing = new Billing(db, new Licenses(db, config.secret, [], primaryTenant), adapter);
+  await billing.enqueueReconcile(["sub_1"]);
+  await billing.run(async () => null, { maxRequests: 20 });
+  assert.equal((await db("licenses").first()).plan_id, plan.id);
+  const metrics = await db("invoice_metrics").first();
+  assert.equal(metrics.regional_review, 1);
+  assert.equal(metrics.regional_country, "IN");
 });

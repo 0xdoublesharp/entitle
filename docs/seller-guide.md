@@ -80,6 +80,52 @@ Use a new price to change seats. Changing a display name does not rewrite paid
 history. A future paid period applies at its start; overlapping grants preserve
 the larger paid allowance. An unpaid upgrade grants no extra seats.
 
+### Offer regional pricing
+
+Open **Products & sales → Pricing & tax → Regional pricing**. Choose a country
+to preview each plan, then enable regional pricing and save. Monthly, annual
+and lifetime plans keep their features and installation allowances. Bundles
+and Entitle's own hosted subscriptions keep their separate prices.
+
+Entitle suggests discounts of 0%, 20%, 40%, 60% or 75% using the
+[World Bank household price level index](https://data.worldbank.org/indicator/PA.NUS.PRVT.PLI)
+for 2025 (World Development Indicators, CC BY 4.0). Entitle groups the
+difference from the US index of 100 into the nearest discount band. The
+bands are fixed for this release. An unknown location or a country without
+a suggestion uses the standard price unless a known country has an override.
+
+- Set a workspace maximum (60% by default), a lower cap for any product,
+  and minimum prices by currency. A zero product cap excludes the product.
+- Enter a country discount to replace its suggestion. Both caps still apply.
+  Reset the country to restore automatic pricing.
+- To charge in another currency, choose the plan and charge currencies and a
+  fixed exchange rate. For example, a $99 plan with a 60% cap and an illustrative
+  rate of 87 INR per USD comes to ₹3,445.20 before rounding and ₹3,499 at
+  checkout, before any additional tax. Review rates and currency support
+  with your merchant account. Without a fixed rate, the discount applies
+  in the plan currency. Rounding respects both currency minimums and the
+  discount caps. A price that would no longer save the buyer money reverts
+  to the standard offer.
+
+Entitle detects the buyer's country from their IP address. The first time
+you enable regional pricing, buyers may briefly see standard prices while
+the country database downloads. If detection stays unavailable, ask your
+operator to check [country detection](configuration.md#regional-price-routing).
+Entitle creates and reuses fixed prices on your Stripe account as buyers
+start checkout. Allow the integration to read and create prices. Keep those
+prices available for existing purchases. Changes apply to new checkouts.
+Existing subscriptions renew at the price they started with.
+
+Buyers can switch to the standard price to use a promotion or when traveling.
+Regional checkout asks for a billing address. A conflicting saved address
+requires an update or the standard offer. Embedded checkout also checks
+the entered billing country before payment. Stripe-hosted Checkout collects
+the address on Stripe's page. Entitle reviews payment signals after the charge
+and flags payments when both the billing and issuing countries differ from
+the offer. A foreign card by itself is fine. See **Regional payments and
+reviews** for amounts and refunds by country and currency. Flags leave paid
+access intact.
+
 ### Share a promotion
 
 Create a promotion code in the workspace's Stripe account, then enable **Allow

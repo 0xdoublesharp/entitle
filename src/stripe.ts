@@ -1,3 +1,5 @@
+import { countryConflict, marketSignals, quote, readPolicy, regionalMetrics } from "./regional-pricing.ts";
+import { regionalStripePrice } from "./regional-stripe.ts";
 import { appUrl } from "../packages/shared/app-path.ts";
 import Stripe from "stripe";
 import { randomUUID } from "node:crypto";
@@ -10,7 +12,7 @@ import type {
 import type { Customer, DB, License, Plan, Tenant, Tx } from "./db.ts";
 import { lock } from "./db.ts";
 import type { Config } from "./config.ts";
-import { check } from "./errors.ts";
+import { AppError, check } from "./errors.ts";
 import { stripeApiVersion, stripeWorkerHttpClient, workerTurn } from "./worker-continuation.ts";
 import { oneTimeSnapshot, workerSnapshot, workerResolveSubscription } from "./stripe-worker.ts";
 import { licenseCanRenew } from "./licensing.ts";
@@ -272,7 +274,7 @@ export class StripeBilling implements BillingSource {
       const settled = cashPaid || (creditTotal > 0 && appliedCredit >= creditTotal);
       if (!settled) unsettledInvoiceIds.push(invoice.id);
       if (cashPaid) {
-        let refunded = 0;
+        let refunded = 0, review = false;
         const seenCharges = new Set<string>();
         for await (const payment of this.stripe.invoicePayments.list(
           {
@@ -304,6 +306,7 @@ export class StripeBilling implements BillingSource {
           for (const charge of charges) {
             if (!charge.paid || seenCharges.has(charge.id)) continue;
             seenCharges.add(charge.id);
+            review ||= countryConflict(sub.metadata?.regional_country, marketSignals(charge));
             refunded += charge.amount_refunded;
             if (charge.disputed) {
               let found = false;
@@ -324,6 +327,7 @@ export class StripeBilling implements BillingSource {
         }
         invoices.push({
           invoiceId: invoice.id,
+          ...regionalMetrics(sub.metadata?.regional_country, review),
           currency: invoice.currency,
           paidMinor: invoice.amount_paid,
           refundedMinor: Math.min(invoice.amount_paid, refunded),
@@ -593,13 +597,24 @@ export class StripeBilling implements BillingSource {
     authenticatedCustomerId?: string,
     uiMode: "hosted" | "elements" = "hosted",
     guest: GuestCheckout = {},
-    { promotionCode, renewLicenseId }: { promotionCode?: string | undefined; renewLicenseId?: string | undefined } = {},
+    { promotionCode, renewLicenseId, country, regionalQuote }: {
+      promotionCode?: string | undefined; renewLicenseId?: string | undefined;
+      country?: string | undefined; regionalQuote?: string | undefined;
+    } = {},
   ) {
     this.checkoutAvailable();
     check(plan.tenant_id === this.tenant.id, 403, "tenant_denied", "Plan belongs to another tenant.");
     this.checkoutModeAvailable(uiMode);
     if (renewLicenseId)
       check(authenticatedCustomerId, 401, "login_required", "Sign in before renewing a license.");
+    const regional = regionalQuote ? quote(readPolicy(this.tenant), plan, country) : undefined;
+    const validateQuote = (current: typeof regional) => {
+      check(!regionalQuote || current?.revision === regionalQuote,
+        409, "regional_price_changed", "Your regional price changed. Review the updated price before continuing.");
+    };
+    validateQuote(regional);
+    check(!regional || !promotionCode, 409, "promotions_disabled",
+      "Use the standard price to apply a promotion code.");
     // Commit the local identity before HTTP so retries retain the same provider
     // idempotency key even if the network response or subsequent database write fails.
     const { customer, created } = await this.db.transaction(async (tx) => {
@@ -629,7 +644,8 @@ export class StripeBilling implements BillingSource {
     const tenant = await this.db<Tenant>("tenants").where({ id: this.tenant.id }).first();
     check(tenant, 404, "tenant_not_found", "Tenant was not found.");
     const tax = await this.checkoutTax(tenant, plan.product_id);
-    const allowPromoCodes = tenant.allow_promotion_codes === 1;
+    if (regional) validateQuote(quote(readPolicy(tenant), plan, country));
+    const allowPromoCodes = !regional && tenant.allow_promotion_codes === 1;
     let promotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
       { allow_promotion_codes: allowPromoCodes };
     if (promotionCode !== undefined) {
@@ -649,9 +665,30 @@ export class StripeBilling implements BillingSource {
       );
       promotion = { discounts: [{ promotion_code: promo.id }] };
     }
+    if (regional && customer.stripe_id) {
+      const previous = await this.stripe.customers.retrieve(customer.stripe_id, {}, this.options());
+      check(!previous.deleted && (!previous.address?.country || previous.address.country === country),
+        409, "regional_address", "Your saved billing country differs. Choose the standard price or update your billing address.");
+    }
+    const regionalError = (error: unknown): never => {
+      // An account may reject a currency or have a higher settlement minimum.
+      // Never silently start a second session for a different amount.
+      if (regional && error instanceof Stripe.errors.StripeInvalidRequestError)
+        throw new AppError(409, "regional_price_unavailable",
+          "Stripe could not accept this regional checkout. Choose the standard price or contact the seller.");
+      throw error;
+    };
+    const priceId = regional
+      ? await regionalStripePrice(this, plan, price, regional).catch(regionalError)
+      : plan.stripe_price_id;
     const stripeId = await this.checkoutStripeCustomer(customer);
     await this.db.transaction(async (tx) => {
       await lock(tx, "billing", this.tenant.id);
+      if (regional) {
+        const current = await tx<Tenant>("tenants").where({ id: tenant.id }).first();
+        const active = await tx<Plan>("plans").where({ tenant_id: tenant.id, id: plan.id }).whereNull("archived_at").first();
+        validateQuote(current && active ? quote(readPolicy(current), active, country) : undefined);
+      }
       // Price and customer lookups happen outside SQL. Closure or reassignment
       // during either request must not open Checkout for the old identity.
       const mapped = await tx("customers").where({
@@ -671,6 +708,7 @@ export class StripeBilling implements BillingSource {
     const metadata = {
       product_id: plan.product_id,
       plan_id: plan.id,
+      ...(regional ? { regional_country: regional.country } : {}),
       ...(renewLicenseId ? { renew_license_id: renewLicenseId } : {}),
     };
     const hostedFee = this.config.deploymentMode === "hosted"
@@ -685,7 +723,7 @@ export class StripeBilling implements BillingSource {
               payment_intent_data: {
                 metadata,
                 ...(hostedFee > 0
-                  ? { application_fee_amount: Math.round((price.unit_amount ?? 0) * hostedFee / 100) }
+                  ? { application_fee_amount: Math.round((regional?.unit_amount ?? price.unit_amount ?? 0) * hostedFee / 100) }
                   : {}),
               },
             }
@@ -698,13 +736,20 @@ export class StripeBilling implements BillingSource {
             }),
         ...tax,
         ...promotion,
-        line_items: [{ price: plan.stripe_price_id, quantity: 1 }],
+        ...(regional ? {
+          currency: regional.currency,
+          adaptive_pricing: { enabled: false },
+          billing_address_collection: "required" as const,
+          customer_update: { ...tax.customer_update, address: "auto" as const },
+        } : {}),
+        line_items: [{ price: priceId, quantity: 1 }],
         customer: stripeId,
         ...this.checkoutPresentation(uiMode),
       },
       this.options(),
-    );
-    return this.checkoutResponse(session, uiMode);
+    ).catch(regionalError);
+    const response = this.checkoutResponse(session, uiMode);
+    return regional && uiMode === "elements" ? { ...response, regionalCountry: regional.country } : response;
   }
   private checkoutResponse(
     session: Stripe.Checkout.Session,
