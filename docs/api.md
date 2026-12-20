@@ -5,11 +5,6 @@ client package and feed requirements, see [platform support](platform-support.md
 
 Errors use `{error:{code,message,requestId}}`. Credentials belong in Authorization headers or request JSON, never package URLs. Responses containing identity, client secrets or customer data are `Cache-Control: no-store`. Requests have IDs and rate limits. No legacy unscoped licensing routes exist.
 
-Activation status (`GET` and `HEAD /activation`) has a shared 60-request-per-minute IP
-admission limit. Other installation-token routes retain a 1,000-request-per-minute
-aggregate IP ceiling alongside their per-installation route budgets. IPv6
-addresses are grouped by `/64`; throttled responses include `Retry-After`.
-
 For task walkthroughs, start with [client integration](client-integration.md),
 [seller guide](seller-guide.md), [CLI](cli.md), or [outgoing webhooks](webhooks.md).
 The route tables below are relative to their stated prefix. `:tenant` is a
@@ -90,8 +85,6 @@ assume every mutation supports a caller-supplied idempotency header. Activation
 retries use the stable installation ID; immutable version/target publication
 conflicts rather than overwriting. Reverse proxies can return non-JSON failures.
 
-Public marketing: `/`. Public docs: `/docs` and `/docs/`. Seller UI: `/seller`. Buyer UI: `/t/:tenant`. Tenant slugs are immutable. The server resolves them before business logic; ownership, scoped credentials and database constraints enforce isolation.
-
 ## Deployment modes
 
 The licensing, customer, activation, release and updater APIs are shared by both
@@ -124,24 +117,9 @@ The dashboard sends the invitation token to `POST /api/v1/platform/invitations/a
 
 Prefix `/api/v1/platform`:
 
-GET /info includes deploymentMode and applicationFeePercent. In standalone,
-auth/request only issues links for STANDALONE_OWNER_EMAIL and silently ignores
-other addresses; a verified owner receives primary membership. POST /tenants,
-GET /stripe/callback and seller /stripe/connect, /platform/checkout and
-/platform/portal are unavailable. Only /tenants/primary business routes are
-served. Hosted mode retains the multitenant behavior below.
-
-Standalone receives signed raw merchant events at
-/api/v1/stripe/merchant-webhook using STRIPE_WEBHOOK_SECRET and rejects
-connected-account scope. Hosted uses platform-webhook and connect-webhook;
-these are unavailable in standalone, and merchant-webhook is unavailable in
-hosted. Mode and signature checks precede event persistence. Test/live modes
-cannot be mixed. No browser callback grants entitlement.
-
-In hosted deployment mode, checkout uses the server's configured application_fee_percent for new
-subscriptions in both Checkout interfaces; sellers cannot set a fee in request
-JSON. Standalone uses direct merchant Stripe context and omits stripeAccount
-from Elements configuration. Existing subscriptions are not updated.
+Use the [deployment mode table](#deployment-modes) to select the correct
+Stripe webhook and signing secret. Keep test and live credentials separate.
+Standalone Elements uses the merchant account directly and omits `stripeAccount`.
 
 | Method | Route            | Input / behavior                                                                      |
 | ------ | ---------------- | ------------------------------------------------------------------------------------- |
@@ -152,8 +130,6 @@ from Elements configuration. Existing subscriptions are not updated.
 | POST   | /auth/logout     | `{}`; removes session                                                                 |
 | POST   | /tenants         | `{slug,name}`; owner-only, serialized creation and trial/cap checks                   |
 | GET    | /stripe/callback | Stripe OAuth code/state; bound to owner/session and fixed return URI                  |
-
-Authenticated browser mutations require an exact `Origin: PUBLIC_ORIGIN` and `X-CSRF-Token` from the appropriate `/me`. Sessions are HttpOnly, SameSite=Lax, Secure in production. Seller and buyer credentials are separate; buyer cookies are tenant-specific. Email tokens in fragments are removed before submission and require explicit confirmation.
 
 ## Tenant buyer / software API
 
@@ -204,7 +180,7 @@ retain their separate per-installation route budgets and share a wider admission
 ceiling of 1,000 requests per minute per IP. IPv6 addresses in the same `/64`
 share an IP budget. Rate-limit responses use HTTP 429 and include `Retry-After`.
 
-Hosted checkout returns `{url}`. Elements returns `{uiMode:"elements",clientSecret,publishableKey,stripeAccount,returnUrl}`. Initialize the official Stripe.js loader with that publishable key and `stripeAccount`, then `initCheckoutElementsSdk({clientSecret,elementsOptions:{appearance:...}})`. Mount the Payment Element, load actions, display Stripe's canonical total and confirm through Stripe. Keep secrets only in memory. Neither a successful confirmation nor the return URL grants entitlement. Card details go directly to Stripe. See [Elements design](architecture.md#checkout-and-billing).
+Hosted checkout returns `{url}`. Elements returns `{uiMode:"elements",clientSecret,publishableKey,stripeAccount,returnUrl}`. Initialize the official Stripe.js loader with that publishable key and `stripeAccount`, then `initCheckoutElementsSdk({clientSecret,elementsOptions:{appearance:...}})`. Mount the Payment Element, load actions, display Stripe's canonical total and confirm through Stripe. Keep secrets only in memory. Neither a successful confirmation nor the return URL grants entitlement. Card details go directly to Stripe.
 
 `promotionCode` accepts 1–64 ASCII letters, digits, underscores, or hyphens.
 Enable `allowPromotionCodes` in Commerce settings before accepting codes.
@@ -393,11 +369,7 @@ issuance never charges or enrolls the customer, including after Stripe is added.
 
 `/api/v1/operator` requires the independent platform operator token: GET `/tenants`, POST `/tenants/:id/status` (`suspended`, `exempt`, `maxProducts`, `maxStorageBytes`), POST `/tenants/:id/owner` (`email`, verified seller), POST `/tenants/:id/reconcile`, GET `/jobs`, POST `/jobs/run`, POST `/jobs/:table/:id/retry` (platform_work/platform_emails). Local fixture configuration is POST `/local/tenants/:id` (`connected?`, `paidDays?`, at least one).
 
-Tenant and operator job runs share background billing admission. A tenant run
-processes only its own work and can leave billing pending for a later fair turn.
-Long provider scans checkpoint their progress; budget pauses do not consume
-failure retries or mark an event processed. Complete canonical evidence is
-required before grants or quota change. API-only roles refuse job execution.
+Use a worker for [job execution and recovery](deployment.md#cli-and-reconciliation).
 
 `POST /api/v1/stripe/platform-webhook` verifies the raw body with the platform signing secret and rejects connected events. `POST /api/v1/stripe/connect-webhook` uses the separate Connect secret, requires account+configured mode, and resolves the immutable account mapping. Events and work commit before acknowledgment. Duplicate and reordered events reconcile canonical state. Provider failures retry without erasing purchased grants.
 
@@ -405,15 +377,7 @@ After signature verification, Connect events from the other Stripe mode return `
 
 `GET /api/v1/health` is process liveness. `GET /api/v1/ready` checks database, S3 bucket access and private working-directory access. Both return generic failures without credentials.
 
-Platform delinquency blocks new capacity and purchases after grace, while existing buyers retain paid downloads, activation/recovery and billing reconciliation. Explicit abuse suspension blocks tenant business service; platform billing/key recovery and operator routes remain available. Neither state remotely disables installed software.
-
-Checkout creation reserves no purchase authority. First paid-license issuance
-rechecks the current workspace and sandbox parent. Suspension or hosted capacity
-expiry leaves the encrypted provider event unprocessed and its job pending until
-authority returns; these holds consume no failure retries and have no 72-hour
-expiry. Existing subscriptions still reconcile renewals, refunds and disputes.
-The hold does not cancel or refund a provider payment; unresolved payments need
-merchant recovery or refund.
+For a payment held after checkout, see [merchant recovery](deployment.md#buyer-checkout-and-billing-in-both-versions).
 
 ## Account security and sensitive actions
 

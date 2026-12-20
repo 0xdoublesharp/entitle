@@ -10,29 +10,22 @@ define('ENTITLE_API_URL', 'https://entitle.doublesharp.com/api/v1/tenants/your-p
 define('ENTITLE_PRODUCT', 'entitle-example');
 ```
 
-The corresponding option names are `entitle_api_url` and `entitle_product`. Constants take precedence. The API product may instead be `validated-field-pro`; configure seller product setup with `"pluginBasename": "entitle-example/entitle-example.php"` so its releases install into the example's directory. With no explicit basename, publication expects `<product-slug>/<product-slug>.php`. Setup retries preserve the configured basename when `pluginBasename` is omitted. A successful publication saves the effective basename, including the implicit default, and that identity stays immutable while any release exists, including withdrawn releases. Every ZIP entry must be inside that directory. Exactly one root PHP file must have a nonempty WordPress Plugin Name header, at the configured basename, with Version equal to the published version. Headers are read from the initial 8 KiB using WordPress get_file_data matching and cleanup, including optional PHP opening tags. WordPress also recognizes header-shaped lines inside strings and templates; those lines therefore participate in the version and duplicate-plugin checks. Replace the plugin directory, basename and headers when adapting this client to the real product.
+Set the seller's `pluginBasename` to the plugin's real path, such as
+`entitle-example/entitle-example.php`, before publishing. ZIP entries must
+share that directory. WordPress can interpret header-shaped lines inside
+strings as plugin headers. Check the first 8 KiB for duplicates.
 
-The license form checks administrator capability and a WordPress nonce. Keys go in a JSON POST body and are never stored. The installation token and a SHA-256 key fingerprint are stored in non-autoloaded options. The fingerprint permits same-key activation retries without storing the raw key. Treat database copies and backups as credentials.
+Treat database backups as credentials. Deactivate against the original
+service before switching keys, product or API URL. Disabling the plugin
+alone leaves its license seat occupied.
 
-Deactivate the current license before entering a different key so its seat is released. Existing activations without a fingerprint also require deactivation before entering a key. The client creates its installation UUID once with atomic `add_option`; license deactivation and plugin deactivation preserve it. No plugin activation/deactivation hook silently consumes or releases a license seat.
+For an intentionally independent clone, explicitly deactivate its copied license state and generate a new installation UUID before activation. Do not reset IDs on routine plugin updates or URL changes.
 
-Transport failures and unconfirmed deactivation retain the token for retry. An exact `401 invalid_activation` response confirms that the token is already invalid, allowing an explicit deactivation retry to clear local credentials and cached offers.
-
-For an intentionally independent clone, explicitly deactivate its copied license state and generate a new installation UUID before activation. Do not reset IDs on routine plugin updates or URL changes. Keep the API URL and product stable for an activated installation; deactivate against the original service before changing either setting.
-
-## Update behavior
-
-The updater registers on every plugin load, before any product feature or compatibility gate. There are no remote feature gates. The example shortcode `[entitle_example]` keeps working without a license, after expiry or deactivation, and during service outages.
-
-This small example uses native WordPress hooks instead of bundling an update-checker dependency. Its responsibilities are limited to one product, JSON metadata and authenticated packages. [`pre_set_site_transient_update_plugins`](https://developer.wordpress.org/reference/hooks/pre_set_site_transient_transient/) adds offers to WordPress's normal cache; `plugins_api` supplies the details modal. [`http_request_args`](https://developer.wordpress.org/reference/hooks/http_request_args/) attaches Bearer only during this client’s own synchronous verified download, for its exact package URL at the configured origin and API prefix. It never authenticates unrelated global HTTP requests. URLs with credentials, query strings, fragments, encoded path components or extra path segments do not receive the token. All authenticated HTTP requests disable redirects. WordPress admin, WP-CLI and cron use these same hooks.
-
-Package URLs contain no credentials and have no client expiration. The server rechecks entitlement at download time, so a cached offer does not bypass expiry, token rotation or withdrawal. Metadata is cached for one hour and retained for at most one day. Temporary request failures can reuse that validated cache; explicit 401/403 removes the offer. Installed features and activation state remain intact. Metadata and transport errors displayed to administrators are fixed local messages, without raw service responses.
-
-Explicit foreign-plugin hook attribution preserves the preceding handler result. Own-plugin packages fail closed after an endpoint/configuration change and reject files returned by an earlier handler without this client’s verification. Unattributed other-product packages remain untouched.
-
-The `upgrader_pre_download` hook downloads with WordPress's `download_url`, checks SHA-256, removes a failed temporary file, and returns the verified file to the normal upgrader. Minimum WP/PHP versions remain in update offers. The client separately checks `min_free` and blocks installation with an actionable message while keeping the offer visible. Set `ENTITLE_FREE_VERSION` to the actual installed Free plugin version before the client loads, or provide `entitle_free_version`; the default is `0.0.0`. Publish minimum Free `0.0.0` if the example has no Free dependency. A real product should read the installed Free plugin's version rather than asking users to maintain this option.
-
-Future releases can require a newer PHP/WP/Free version than the installed release. Those requirements do not stop this updater from registering or hide the newer release. The bootstrap itself must remain parseable on its declared supported PHP version. Keep this distinction when adapting the example.
+Register the updater before compatibility checks so an older install can
+still discover a compatible release. Keep the bootstrap parseable by the
+oldest supported PHP runtime. For a Free dependency, set `ENTITLE_FREE_VERSION`
+from the installed plugin before the client loads. Otherwise publish
+a minimum Free version of `0.0.0`.
 
 ## Local verification
 

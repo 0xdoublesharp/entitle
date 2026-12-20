@@ -49,10 +49,10 @@ uses synthetic purchases and makes no Stripe charges.
 | Automate publishing and operations | [API](docs/api.md), [CLI](docs/cli.md), [MCP](docs/mcp.md), [OIDC publishing](docs/oidc-publishing.md), and [webhooks](docs/webhooks.md) |
 | Configure, back up, and troubleshoot a server | [Deployment](docs/deployment.md), [configuration](docs/configuration.md), [backup](docs/backup.md), and [troubleshooting](docs/troubleshooting.md) |
 | Move a workspace or handle privacy requests | [Portability](docs/portability.md) and [operator maintenance](docs/operator-maintenance.md) |
-| Develop or verify a change | [Development](docs/development.md), [architecture](docs/architecture.md), and [testing](docs/testing.md) |
+| Install an SDK or plugin | [Node](packages/sdk/README.md), [WordPress & PHP](packages/wordpress-sdk/README.md), [example plugin](docs/wordpress.md) |
+| Verify a change | [Fixtures and release checks](docs/testing.md) |
 
-See the [full documentation index](docs/README.md) or open the public guide at
-`/docs` on a running deployment. The
+The public guide is available at `/docs` on a running deployment. The
 [authentication policy](docs/authentication-policy.md) explains sign-in options
 and which passkeys or hardware keys can approve sensitive actions. Keep seller
 API keys in private automation environments.
