@@ -6,6 +6,7 @@ import {
   scryptSync,
   createCipheriv,
   createDecipheriv,
+  generateKeyPairSync,
 } from "node:crypto";
 import {
   access,
@@ -21,6 +22,12 @@ import { createTenant, migrate } from "../src/db.ts";
 import { hash, seal, unseal } from "../src/crypto.ts";
 import { Licenses } from "../src/licensing.ts";
 import { Billing } from "../src/billing.ts";
+import { Affiliates } from "../src/affiliates.ts";
+import {
+  buildSignedEntitlement,
+  ensureTenantSigningKey,
+  verifyEntitlementProof,
+} from "../src/entitlements.ts";
 import { InMemoryArtifactStore, type ArtifactStore } from "../src/storage.ts";
 import { isolatedDatabase } from "./helpers/database.ts";
 import {
@@ -851,6 +858,88 @@ test("export routes require scoped tenant authorization, fresh transfer verifica
   });
   assert.equal(apiDownload.statusCode, 200);
   await descriptorClosed;
+
+  // Non-owner team members (billing, admin) cannot create or access workspace transfers.
+  for (const [role, token] of [
+    ["billing", "billing-session-portability"],
+    ["admin", "admin-session-portability"],
+  ] as const) {
+    const memberId = randomUUID();
+    await f.db("seller_users").insert({
+      id: memberId,
+      email: `${role}@example.test`,
+      verified_at: 1,
+      created_at: 1,
+    });
+    await f.db("seller_memberships").insert({
+      tenant_id: f.tenant.id,
+      user_id: memberId,
+      role,
+      created_at: 1,
+    });
+    await f.db("seller_sessions").insert({
+      id: hash(token),
+      user_id: memberId,
+      expires_at: Date.now() + 60000,
+    });
+    const memberHeaders = {
+      origin: config.origin,
+      cookie: `${auth.cookieName}=${token}`,
+      "x-csrf-token": csrf(token, sourceSecret),
+    };
+    const denied = await app.inject({
+      method: "POST",
+      url: `${prefix}/exports`,
+      remoteAddress: `127.0.0.${role === "billing" ? 11 : 12}`,
+      headers: memberHeaders,
+      payload: { passphrase },
+    });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().code, "role_denied");
+  }
+
+  // Once a workspace has an offline signing key, data:export API keys cannot create or download its export;
+  // an interactive workspace owner session with fresh tenant_transfer verification is required.
+  await f.portability.deleteExport(f.tenant.id, apiExport.json().id);
+  await ensureTenantSigningKey(f.db, f.tenant.id, sourceSecret);
+  const keyBlocked = await app.inject({
+    method: "POST",
+    url: `${prefix}/exports`,
+    remoteAddress: "127.0.0.13",
+    headers: { authorization: "Bearer DE-TK-export-portability" },
+    payload: { passphrase },
+  });
+  assert.equal(keyBlocked.statusCode, 403);
+  assert.equal(keyBlocked.json().code, "signing_key_owner_required");
+
+  const ownerKeyExport = await app.inject({
+    method: "POST",
+    url: `${prefix}/exports`,
+    remoteAddress: "127.0.0.14",
+    headers,
+    payload: { passphrase },
+  });
+  assert.equal(ownerKeyExport.statusCode, 200, ownerKeyExport.body);
+  const keyDownloadBlocked = await app.inject({
+    url: `${prefix}/exports/${ownerKeyExport.json().id}/manifest`,
+    remoteAddress: "127.0.0.15",
+    headers: { authorization: "Bearer DE-TK-export-portability" },
+  });
+  assert.equal(keyDownloadBlocked.statusCode, 403);
+  assert.equal(keyDownloadBlocked.json().code, "signing_key_owner_required");
+  await f.portability.deleteExport(f.tenant.id, ownerKeyExport.json().id);
+  await f.db("tenants")
+    .where({ id: f.tenant.id })
+    .update({ signing_public_key: null, signing_private_key_cipher: null });
+  const restoredApiExport = await app.inject({
+    method: "POST",
+    url: `${prefix}/exports`,
+    remoteAddress: "127.0.0.16",
+    headers: { authorization: "Bearer DE-TK-export-portability" },
+    payload: { passphrase },
+  });
+  assert.equal(restoredApiExport.statusCode, 200, restoredApiExport.body);
+  apiExport.json = () => restoredApiExport.json();
   for (const [listHeaders, expected] of [
     [{}, 401],
     [{ authorization: "Bearer DE-TK-read-only-portability" }, 403],
@@ -872,7 +961,7 @@ test("export routes require scoped tenant authorization, fresh transfer verifica
   }
   assert.equal(
     verification,
-    1,
+    2,
     "recovery metadata needs scoped auth, not a fresh mutation challenge",
   );
   const deniedScopeDownload = await app.inject({
@@ -3185,4 +3274,243 @@ test("pending requests reject foreign or open-closure receipts without silently 
     code: "invalid_bundle",
   });
   assert.equal((await f.destination("account_closures")).length, 0);
+});
+
+test("workspace transfer preserves seller notes on paid licenses, offline signing keys, and affiliates while importing legacy v1 bundles", async (t) => {
+  const f = await fixture(t);
+  // Add an internal seller note to the paid subscription license AND add a paid lifetime license with a note.
+  await f
+    .db("licenses")
+    .where({ id: f.license })
+    .update({ internal_note: "VIP renewal terms" });
+  const lifetimeId = randomUUID();
+  await f.db("licenses").insert({
+    tenant_id: f.tenant.id,
+    id: lifetimeId,
+    customer_id: f.customer,
+    product_id: f.product,
+    plan_id: f.plan,
+    site_allowance: 5,
+    paid_through: Date.UTC(9999, 11, 31, 23, 59, 59),
+    billing_status: "lifetime",
+    subscription_id: null,
+    one_time_payment_id: "cs_life_note",
+    provenance: "paid",
+    expires_at: null,
+    internal_note: "Lifetime migration note",
+    key_hash: hash("lifetime-note-key"),
+    revoked: 0,
+    refund_revoked: 0,
+    suspended: 0,
+    lock_version: 0,
+  });
+
+  // Create tenant signing key pair and affiliate state (affiliate, code, pending + paid commissions).
+  const sourceKey = await ensureTenantSigningKey(f.db, f.tenant.id, sourceSecret);
+  const sourceAffiliates = new Affiliates(f.db, f.tenant.id);
+  const partner = await sourceAffiliates.createAffiliate({
+    name: "Migrated Partner",
+    email: "migrated-partner@example.test",
+    commissionType: "percent",
+    commissionValue: 2000,
+    recurring: true,
+    holdDays: 14,
+  });
+  const code = await sourceAffiliates.createCode({
+    affiliateId: partner.id,
+    code: "MOVE20",
+    productId: f.product,
+  });
+  const pendingComm = await sourceAffiliates.recordCommission({
+    code: "MOVE20",
+    orderReference: "in_pending_transfer",
+    currency: "usd",
+    grossMinor: 5000,
+    productId: f.product,
+    licenseId: f.license,
+    customerId: f.customer,
+  });
+  const paidComm = await sourceAffiliates.recordCommission({
+    code: "MOVE20",
+    orderReference: "in_paid_transfer",
+    currency: "usd",
+    grossMinor: 10000,
+    productId: f.product,
+    licenseId: lifetimeId,
+    customerId: f.customer,
+  });
+  await f
+    .db("affiliate_commissions")
+    .where({ id: paidComm.id })
+    .update({ available_at: Date.now() - 1000 });
+  await sourceAffiliates.markPaid(paidComm.id);
+  // Large zero-decimal invoice gross (> 99,999,999 minor units) must still export cleanly.
+  await f.db("affiliate_commissions").insert({
+    id: randomUUID(),
+    tenant_id: f.tenant.id,
+    affiliate_id: partner.id,
+    affiliate_code_id: code.id,
+    license_id: f.license,
+    customer_id: f.customer,
+    order_reference: "in_large_idr",
+    currency: "idr",
+    gross_minor: 150000000,
+    commission_minor: 30000000,
+    status: "pending",
+    available_at: Date.now() + 86400000,
+    paid_at: null,
+    reversed_at: null,
+    created_at: Date.now(),
+  });
+
+  // Active renewal blocks export, while an abandoned >25h null-session row does not.
+  await f.db("renewal_checkouts").insert({
+    tenant_id: f.tenant.id,
+    license_id: f.license,
+    request_hash: hash("pending-export-renewal"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_pending_export",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  await assert.rejects(f.bundle(), { status: 409, code: "renewal_checkout_pending" });
+  await f.db("renewal_checkouts")
+    .where({ tenant_id: f.tenant.id, license_id: f.license })
+    .update({ stripe_session_id: null, updated_at: Date.now() - 26 * 3600000 });
+
+  // Tampered/mismatched, public-in-private, or non-Ed25519 signing key must be rejected on import.
+  const bundle = await f.bundle();
+  await f.db("renewal_checkouts").where({ tenant_id: f.tenant.id }).delete();
+  const badDir = `${f.root}/bad-key-bundle`;
+  await mkdir(badDir, { recursive: true });
+  for (const name of await readdir(bundle.directory))
+    await writeFile(join(badDir, name), await readFile(join(bundle.directory, name)));
+  await rewriteManifest(badDir, (manifest) => {
+    (manifest.tenant as Record<string, unknown>).signing_public_key = "not-matching-key";
+  });
+  await assert.rejects(importPortability(f.options(badDir)), { code: "invalid_bundle" });
+
+  const pubInPrivDir = `${f.root}/pub-in-priv-bundle`;
+  await mkdir(pubInPrivDir, { recursive: true });
+  for (const name of await readdir(bundle.directory))
+    await writeFile(join(pubInPrivDir, name), await readFile(join(bundle.directory, name)));
+  await rewriteManifest(pubInPrivDir, (manifest) => {
+    const tenantObj = manifest.tenant as Record<string, unknown>;
+    tenantObj.signing_private_key = tenantObj.signing_public_key;
+  });
+  await assert.rejects(importPortability(f.options(pubInPrivDir)), { code: "invalid_bundle" });
+  assert.equal((await f.destination("licenses")).length, 0);
+
+  const ecPair = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const ecDir = `${f.root}/ec-key-bundle`;
+  await mkdir(ecDir, { recursive: true });
+  for (const name of await readdir(bundle.directory))
+    await writeFile(join(ecDir, name), await readFile(join(bundle.directory, name)));
+  await rewriteManifest(ecDir, (manifest) => {
+    const tenantObj = manifest.tenant as Record<string, unknown>;
+    tenantObj.signing_public_key = ecPair.publicKey;
+    tenantObj.signing_private_key = ecPair.privateKey;
+  });
+  await assert.rejects(importPortability(f.options(ecDir)), { code: "invalid_bundle" });
+
+  // Clean import preserves notes, signing key, and affiliate state.
+  await importPortability(f.options(bundle.directory));
+  const destSub = await f.destination("licenses").where({ id: f.license }).first();
+  const destLife = await f.destination("licenses").where({ id: lifetimeId }).first();
+  assert.equal(destSub.internal_note, "VIP renewal terms");
+  assert.equal(destLife.internal_note, "Lifetime migration note");
+
+  const destTenant = await f.destination("tenants").where({ id: "primary" }).first();
+  assert.equal(destTenant.signing_public_key, sourceKey.publicKeyPem);
+  const destProof = await buildSignedEntitlement(
+    f.destination,
+    destTenant,
+    destinationSecret,
+    destSub,
+    "portable-product",
+  );
+  assert.equal(destProof.publicKey, sourceKey.publicKeyPem);
+  const verified = verifyEntitlementProof(destProof.proof, sourceKey.publicKeyPem);
+  assert.equal(verified.licenseId, f.license);
+
+  const destAffiliates = new Affiliates(f.destination, "primary");
+  const destList = await destAffiliates.listCommissions({ affiliateId: partner.id });
+  assert.equal(destList.length, 3);
+  assert.equal(destList.find((c) => c.id === pendingComm.id)?.status, "pending");
+  assert.equal(destList.find((c) => c.id === paidComm.id)?.status, "paid");
+  assert.equal(destList.find((c) => c.order_reference === "in_large_idr")?.gross_minor, 150000000);
+  assert.equal((await destAffiliates.listCodes(partner.id))[0]!.id, code.id);
+
+  // Subsequent subscription renewal on destination accrues commission for the transferred affiliate code.
+  const destPlan = await f.destination("plans").where({ id: f.plan }).first();
+  const destCustomer = await f.destination("customers").where({ id: f.customer }).first();
+  const now = Date.now();
+  const destBilling = new Billing(
+    f.destination,
+    new Licenses(f.destination, destinationSecret, [], destTenant),
+    {
+      snapshot: async () => ({
+        subscriptionId: "sub_paid",
+        customerId: destCustomer.stripe_id,
+        email: destCustomer.email,
+        billingStatus: "active",
+        affiliateCode: "MOVE20",
+        suspended: false,
+        fullyRefunded: false,
+        grants: [
+          {
+            id: "g_post_transfer",
+            invoiceId: "in_post_transfer",
+            priceId: destPlan.stripe_price_id,
+            periodStart: now,
+            periodEnd: now + 86400000,
+            paidAt: now,
+            settled: true,
+          },
+        ],
+        invoices: [
+          { invoiceId: "in_post_transfer", currency: "usd", paidMinor: 8000, refundedMinor: 0 },
+        ],
+      }),
+    },
+  );
+  await destBilling.reconcile("sub_paid");
+  const afterRenewal = await destAffiliates.listCommissions({ affiliateId: partner.id });
+  assert.equal(afterRenewal.length, 4);
+  assert.equal(
+    afterRenewal.find((c) => c.order_reference === "in_post_transfer")?.commission_minor,
+    1600,
+  );
+
+  // Legacy v1 manifest omitting signing keys, grants.price_id, and affiliate tables still imports cleanly.
+  const legacyDest = await isolatedDatabase(`sqlite:${f.root}/legacy-dest.sqlite`);
+  t.after(() => legacyDest.close());
+  await migrate(legacyDest.db);
+  const legacyDir = `${f.root}/legacy-v1-bundle`;
+  await mkdir(legacyDir, { recursive: true });
+  for (const name of await readdir(bundle.directory))
+    await writeFile(join(legacyDir, name), await readFile(join(bundle.directory, name)));
+  await rewriteManifest(legacyDir, (manifest) => {
+    const tenantObj = manifest.tenant as Record<string, unknown>;
+    delete tenantObj.signing_public_key;
+    delete tenantObj.signing_private_key;
+    const tbls = manifest.tables as Record<string, Array<Record<string, unknown>>>;
+    delete tbls.affiliates;
+    delete tbls.affiliate_codes;
+    delete tbls.affiliate_commissions;
+    for (const grant of tbls.grants ?? []) delete grant.price_id;
+  });
+  await importPortability({
+    ...f.options(legacyDir),
+    db: legacyDest.db,
+    store: new InMemoryArtifactStore(),
+  });
+  const legacyTenant = await legacyDest.db("tenants").where({ id: "primary" }).first();
+  assert.equal(legacyTenant.signing_public_key, null);
+  assert.equal((await legacyDest.db("affiliates")).length, 0);
 });

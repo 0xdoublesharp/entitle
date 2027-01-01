@@ -577,6 +577,8 @@ for (const basePath of [undefined, "/app", "/tools/app"])
       site_allowance: 1,
       stripe_price_id: "price_annual",
     };
+    await f.db("products").insert({ tenant_id: plan.tenant_id, id: plan.product_id, slug: "product", name: "Product" });
+    await f.db("plans").insert(plan);
     await buyer.checkout(plan, "buyer@example.test", "buyer");
     const hosted = provider.requests.at(-1)!;
     assert.equal(hosted.path, "/v1/checkout/sessions");

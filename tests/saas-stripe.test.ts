@@ -166,14 +166,20 @@ after(async () => {
 });
 const plan = (tenant: Tenant): Plan => ({
   tenant_id: tenant.id,
-  id: "one",
-  product_id: "prod",
+  id: "one-" + tenant.id,
+  product_id: "prod-" + tenant.id,
   name: "One",
   site_allowance: 1,
   stripe_price_id: "price_one",
 });
+async function seedPlan(tenant: Tenant) {
+  const item = plan(tenant);
+  await db("products").insert({ tenant_id: tenant.id, id: item.product_id, slug: "product", name: "Product" });
+  await db("plans").insert(item);
+}
 test("connected checkout scopes duplicate buyer identities and returns to tenant buyer page", async () => {
   for (const tenant of [alpha, beta]) {
+    await seedPlan(tenant);
     const s = source(tenant);
     await s.checkout(plan(tenant), "buyer@example.test");
     await s.portal("cus_1");
@@ -207,6 +213,7 @@ test("connected checkout scopes duplicate buyer identities and returns to tenant
   );
 });
 test("hosted fee is server-controlled in both Checkout interfaces and can be set to zero", async () => {
+  await seedPlan(alpha);
   for (const ui of ["hosted", "elements"] as const) {
     const s = new StripeBilling(db, { ...config, hostedApplicationFeePercent: 0.75, stripePublishableKey: "pk_test_fixture" }, alpha);
     s.stripe = source(alpha).stripe;
@@ -223,6 +230,7 @@ test("hosted fee is server-controlled in both Checkout interfaces and can be set
 });
 test("standalone Stripe uses the merchant account directly with no application fee or connected Elements context", async () => {
   const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  await seedPlan(tenant);
   const s = new StripeBilling(db, { ...config, deploymentMode: "standalone", hostedApplicationFeePercent: 0, stripePublishableKey: "pk_test_fixture" }, tenant);
   s.stripe = source(alpha).stripe;
   const checkout = await s.checkout(plan(tenant), "merchant@example.test", undefined, "elements");
@@ -240,7 +248,7 @@ test("all pagination retains connected account header and snapshot reports canon
   const snapshot = await s.snapshot("sub_1");
   assert.equal(snapshot.grants.length, 1);
   assert.deepEqual(snapshot.invoices, [
-    { invoiceId: "in_1", currency: "usd", paidMinor: 1200, refundedMinor: 300 },
+    { invoiceId: "in_1", currency: "usd", paidMinor: 1200, refundedMinor: 300, paidAt: 10000 },
   ]);
   assert.ok(
     requests.every((r) => r.account === "acct_alpha"),
@@ -289,18 +297,12 @@ test("disconnected and restricted accounts cannot start new sales but retain rec
 test("duplicate invoice payment references count each canonical charge refund once", async () => {
   duplicatePayment = true;
   assert.deepEqual((await source(alpha).snapshot("sub_1")).invoices, [
-    { invoiceId: "in_1", currency: "usd", paidMinor: 1200, refundedMinor: 300 },
+    { invoiceId: "in_1", currency: "usd", paidMinor: 1200, refundedMinor: 300, paidAt: 10000 },
   ]);
 });
 
 test("canonical provider 403 and 404 failures keep reconciliation retryable and preserve purchased grants", async () => {
-  await db("products").insert({
-    tenant_id: alpha.id,
-    id: "prod",
-    slug: "product",
-    name: "Product",
-  });
-  await db("plans").insert(plan(alpha));
+  await seedPlan(alpha);
   const adapter = source(alpha);
   let now = 2000;
   const licensing = new Licenses(db, config.secret, [], alpha, () => now);
@@ -373,6 +375,7 @@ test("canonical provider 403 and 404 failures keep reconciliation retryable and 
 });
 
 test("new guest checkout claims are issued after local commit but before the first provider request, enabling bounded anonymous retries", async () => {
+  await seedPlan(alpha);
   const adapter = source(alpha);
   let claim = "";
   providerError = 403;
@@ -417,13 +420,6 @@ test("new guest checkout claims are issued after local commit but before the fir
     (await db("customers").where({ tenant_id: alpha.id })).length,
     1,
   );
-  await db("products").insert({
-    tenant_id: alpha.id,
-    id: "prod",
-    slug: "product",
-    name: "Product",
-  });
-  await db("plans").insert(plan(alpha));
   await new Billing(
     db,
     new Licenses(db, config.secret, [], alpha),
@@ -442,6 +438,7 @@ test("new guest checkout claims are issued after local commit but before the fir
 });
 
 test("a guest retry loses anonymous authority if payment reconciles while its price request is in flight", async (t) => {
+  await seedPlan(alpha);
   const adapter = source(alpha);
   let claim = "";
   await adapter.checkout(
@@ -455,13 +452,6 @@ test("a guest retry loses anonymous authority if payment reconciles while its pr
       },
     },
   );
-  await db("products").insert({
-    tenant_id: alpha.id,
-    id: "prod",
-    slug: "product",
-    name: "Product",
-  });
-  await db("plans").insert(plan(alpha));
   const billing = new Billing(
     db,
     new Licenses(db, config.secret, [], alpha),

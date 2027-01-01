@@ -829,6 +829,7 @@ test("checkout rejects inactive, unsupported and free prices before creating Str
 });
 
 test("checkout starts a subscription for a paid monthly price", async () => {
+  await mappedPlan();
   routes.set("GET /v1/prices/price_one", () => ({
     active: true,
     type: "recurring",
@@ -843,6 +844,7 @@ test("checkout starts a subscription for a paid monthly price", async () => {
 });
 
 test("authenticated customer without Stripe mapping receives one idempotent mapping and reuses it", async () => {
+  await mappedPlan();
   await db("customers").insert({
     tenant_id: "primary",
     id: "pending",
@@ -877,6 +879,7 @@ test("authenticated customer without Stripe mapping receives one idempotent mapp
 });
 
 test("checkout rejects missing provider URL without issuing any license", async () => {
+  await mappedPlan();
   routes.set("POST /v1/checkout/sessions", () => ({
     id: "cs_missing",
     url: null,

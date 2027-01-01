@@ -12,6 +12,8 @@ import { hash, unseal } from "../src/crypto.ts";
 import { migrate, type Tenant } from "../src/db.ts";
 import { AppError } from "../src/errors.ts";
 import { Licenses } from "../src/licensing.ts";
+import { Auth } from "../src/auth.ts";
+import { CustomerAccounts } from "../src/account-management.ts";
 import {
   OidcPublishing,
   oidcChannelAllowed,
@@ -193,6 +195,236 @@ test("release adoption counts a retried installation once, using its latest outc
     );
   }
   assert.equal((await db("release_install_reports")).length, 4);
+});
+
+test("customer closure preserves distinct installation identities in rollout failure counts and auto-pause", async (t) => {
+  const { db, service, productId, releaseId, report } = await reportingFixture(t);
+  const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  const config = loadConfig({
+    APP_SECRET: "42".repeat(32),
+    OPERATOR_TOKEN: "release-channels-closure-operator-token",
+  });
+  await db("customers").insert({
+    tenant_id: "primary",
+    id: "cust-a",
+    email: "a@example.test",
+    stripe_id: null,
+  });
+  await db("licenses").insert({
+    tenant_id: "primary",
+    id: "lic-a",
+    customer_id: "cust-a",
+    product_id: productId,
+    plan_id: null,
+    site_allowance: 2,
+    paid_through: 0,
+    billing_status: "canceled",
+    subscription_id: null,
+    provenance: "paid",
+    key_hash: hash("closed-key"),
+    revoked: 1,
+    refund_revoked: 0,
+    suspended: 0,
+    lock_version: 0,
+  });
+  await db("installations").insert([
+    {
+      tenant_id: "primary",
+      id: "inst-a1",
+      license_id: "lic-a",
+      installation_id: "client-a1",
+      site_url: "a1.example.test",
+      active: 1,
+      exempt: 0,
+      token_hash: hash("tok-a1"),
+      token_cipher: "cipher-a1",
+    },
+    {
+      tenant_id: "primary",
+      id: "inst-a2",
+      license_id: "lic-a",
+      installation_id: "client-a2",
+      site_url: "a2.example.test",
+      active: 1,
+      exempt: 0,
+      token_hash: hash("tok-a2"),
+      token_cipher: "cipher-a2",
+    },
+  ]);
+
+  // Customer A reports 2 failed installs; Customer B reports 1 failed and 1 succeeded.
+  assert.equal((await report("client-a1", "failed")).autoPaused, false);
+  assert.equal((await report("client-a2", "failed")).autoPaused, false);
+  assert.equal((await report("client-b1", "failed")).autoPaused, false);
+  assert.equal((await report("client-b2", "succeeded")).autoPaused, false);
+
+  // Close Customer A: both of A's reports are scrubbed to distinct anonymized IDs.
+  const requestId = randomUUID();
+  await db("account_closures").insert({
+    tenant_id: "primary",
+    customer_id: "cust-a",
+    id: requestId,
+    status: "awaiting_operator",
+    blockers: "[]",
+    requested_at: Date.now(),
+    completed_at: null,
+  });
+  const accounts = new CustomerAccounts(db, new Auth(db, config, tenant));
+  const closure = await accounts.approveClosure("cust-a", requestId, "op-1", {
+    quiesced: true,
+    stripeReconciled: true,
+    retentionReviewed: true,
+  });
+  assert.equal(closure.status, "completed");
+  const scrubbed = await db("release_install_reports")
+    .where("installation_id", "like", "closed-%")
+    .select("installation_id");
+  assert.equal(scrubbed.length, 2);
+  assert.notEqual(scrubbed[0]!.installation_id, scrubbed[1]!.installation_id);
+
+  // Fifth distinct installation succeeds -> 3 failures out of 5 (60% >= 50%) -> auto-pause triggers!
+  assert.equal((await report("client-c1", "succeeded")).autoPaused, true);
+  assert.equal(
+    (await db("releases").where({ id: releaseId }).first()).rollout_paused,
+    1,
+  );
+  const summary = (await service.adoptionSummary(productId)).releases[0]!;
+  assert.deepEqual(
+    { succeeded: summary.succeeded, failed: summary.failed, failureRate: summary.failureRate },
+    { succeeded: 2, failed: 3, failureRate: 0.6 },
+  );
+});
+
+test("customer closure anonymizes only the closing customer's rollout reports when another customer shares a client installation ID", async (t) => {
+  const { db, service, productId, releaseId } = await reportingFixture(t);
+  const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  const config = loadConfig({
+    APP_SECRET: "42".repeat(32),
+    OPERATOR_TOKEN: "release-channels-shared-id-operator-token",
+  });
+  await db("customers").insert([
+    { tenant_id: "primary", id: "cust-a", email: "a@example.test", stripe_id: null },
+    { tenant_id: "primary", id: "cust-b", email: "b@example.test", stripe_id: null },
+  ]);
+  await db("licenses").insert([
+    {
+      tenant_id: "primary",
+      id: "lic-a",
+      customer_id: "cust-a",
+      product_id: productId,
+      plan_id: null,
+      site_allowance: 1,
+      paid_through: 0,
+      billing_status: "canceled",
+      subscription_id: null,
+      provenance: "paid",
+      key_hash: hash("closed-key-a"),
+      revoked: 1,
+      refund_revoked: 0,
+      suspended: 0,
+      lock_version: 0,
+    },
+    {
+      tenant_id: "primary",
+      id: "lic-b",
+      customer_id: "cust-b",
+      product_id: productId,
+      plan_id: null,
+      site_allowance: 1,
+      paid_through: Date.now() + 86400000,
+      billing_status: "active",
+      subscription_id: null,
+      provenance: "paid",
+      key_hash: hash("active-key-b"),
+      revoked: 0,
+      refund_revoked: 0,
+      suspended: 0,
+      lock_version: 0,
+    },
+  ]);
+  await db("installations").insert([
+    {
+      tenant_id: "primary",
+      id: "inst-row-a",
+      license_id: "lic-a",
+      installation_id: "shared-site-1",
+      site_url: "a.example.test",
+      active: 1,
+      exempt: 0,
+      token_hash: hash("tok-shared-a"),
+      token_cipher: "cipher-a",
+    },
+    {
+      tenant_id: "primary",
+      id: "inst-row-b",
+      license_id: "lic-b",
+      installation_id: "shared-site-1",
+      site_url: "b.example.test",
+      active: 1,
+      exempt: 0,
+      token_hash: hash("tok-shared-b"),
+      token_cipher: "cipher-b",
+    },
+  ]);
+
+  await service.recordInstallReport({
+    releaseId,
+    installationId: "shared-site-1",
+    installationRowId: "inst-row-a",
+    status: "failed",
+    autoPauseThreshold: { minReports: 5, maxFailureRate: 0.5 },
+  });
+  await service.recordInstallReport({
+    releaseId,
+    installationId: "shared-site-1",
+    installationRowId: "inst-row-b",
+    status: "succeeded",
+    autoPauseThreshold: { minReports: 5, maxFailureRate: 0.5 },
+  });
+
+  const requestId = randomUUID();
+  await db("account_closures").insert({
+    tenant_id: "primary",
+    customer_id: "cust-a",
+    id: requestId,
+    status: "awaiting_operator",
+    blockers: "[]",
+    requested_at: Date.now(),
+    completed_at: null,
+  });
+  const accounts = new CustomerAccounts(db, new Auth(db, config, tenant));
+  const closure = await accounts.approveClosure("cust-a", requestId, "op-1", {
+    quiesced: true,
+    stripeReconciled: true,
+    retentionReviewed: true,
+  });
+  assert.equal(closure.status, "completed");
+
+  const reports = await db("release_install_reports").orderBy("status");
+  assert.equal(reports.length, 2);
+  const failedRow = reports.find((r) => r.status === "failed")!;
+  const succeededRow = reports.find((r) => r.status === "succeeded")!;
+  assert.match(failedRow.installation_id, /^closed-/);
+  assert.match(failedRow.installation_row_id, /^closed-/);
+  assert.ok(failedRow.installation_id.length <= 150);
+  assert.ok(failedRow.installation_row_id.length <= 150);
+  // Customer B's report is completely untouched.
+  assert.equal(succeededRow.installation_id, "shared-site-1");
+  assert.equal(succeededRow.installation_row_id, "inst-row-b");
+
+  // Customer B reporting again updates B's own latest outcome rather than creating a third installation.
+  await service.recordInstallReport({
+    releaseId,
+    installationId: "shared-site-1",
+    installationRowId: "inst-row-b",
+    status: "succeeded",
+    autoPauseThreshold: { minReports: 5, maxFailureRate: 0.5 },
+  });
+  const summary = (await service.adoptionSummary(productId)).releases[0]!;
+  assert.deepEqual(
+    { succeeded: summary.succeeded, failed: summary.failed },
+    { succeeded: 1, failed: 1 },
+  );
 });
 
 test("a successful retry in the same millisecond supersedes the failure regardless of UUID order", async (t) => {
@@ -603,6 +835,13 @@ test("ReleaseChannelService covers rollout updates, install reports, auto-pause,
     withdrawnCount: 1,
   });
   assert.equal((await db("releases").where({ id: d1 }).first()).withdrawn, 1);
+  assert.deepEqual(await service.pruneChannelReleases(prodA, "nightly", 2), {
+    withdrawnCount: 0,
+  });
+  assert.deepEqual(
+    (await db("business_events").where({ type: "release.withdrawn" }).pluck("resource_id")).sort(),
+    [n1, n2, d1].sort(),
+  );
 
   // adoptionSummary: unfiltered and filtered
   const allAdoption = await service.adoptionSummary();

@@ -83,7 +83,7 @@ export async function freeLicenseRoutes(
       const { key } = z.object({ key: z.string().trim().min(1).max(200) }).strict().parse(req.body);
       const product = await productFor(req), { db, tenant, licensing, config } = context(req);
       const license = await db<License>("licenses").where({ tenant_id: tenant.id, product_id: product.id, key_hash: hash(key) }).first();
-      check(license && licensing.entitled(license), 403, "invalid_license", "This key does not have Pro download access. Check the key and its expiry.");
+      check(license && licensing.entitled(await licensing.effective(license)), 403, "invalid_license", "This key does not have Pro download access. Check the key and its expiry.");
       const release = await releaseFor(req, product.id);
       const expiresAt = Date.now() + 5 * 60000;
       const token = seal({ kind: "free-license-download", tenantId: tenant.id, productId: product.id,
@@ -99,7 +99,7 @@ export async function freeLicenseRoutes(
       check(ticket.kind === "free-license-download" && ticket.tenantId === tenant.id && ticket.productId === product.id && ticket.expiresAt > Date.now(),
         403, "invalid_download", "Unlock your download again with your license key.");
       const license = await db<License>("licenses").where({ tenant_id: tenant.id, product_id: product.id, id: ticket.licenseId, key_hash: ticket.keyHash }).first();
-      check(license && licensing.entitled(license), 403, "invalid_license", "This key does not have Pro download access.");
+      check(license && licensing.entitled(await licensing.effective(license)), 403, "invalid_license", "This key does not have Pro download access.");
       const release = await db<Release>("releases").where({ tenant_id: tenant.id, product_id: product.id, id: ticket.releaseId,
         withdrawn: 0, channel: "mainline", rollout_paused: 0, rollout_percent: 100 })
         .andWhere("published_at", "<=", Date.now()).first();

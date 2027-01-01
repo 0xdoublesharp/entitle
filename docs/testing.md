@@ -7,8 +7,10 @@ framework's native installation flow.
 ## Fast checks
 
 Use the [pinned toolchain](development.md#toolchain) and a Scratch-backed temporary
-directory. The test runner executes files serially because some fixtures share
-process-wide configuration.
+directory. Tests and coverage run up to four files in parallel by default, within
+the CPU and `COMPUTE_JOBS` limits. Set `ENTITLE_TEST_CONCURRENCY=1` for a serial
+run. Supplying `TEST_DATABASE_URL` always runs files serially because several
+suites reset that database.
 
 ```sh
 pnpm typecheck

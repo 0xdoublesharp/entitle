@@ -176,11 +176,13 @@ export async function buyerRoutes(
       "This plan is no longer available for new purchases.",
     );
     let promotionCode = input.promotionCode;
+    let affiliateCode: string | undefined;
     if (input.affiliateCode) {
       const resolved = await new Affiliates(db, tenant.id).resolveCode(
         input.affiliateCode,
         plan.product_id,
       );
+      affiliateCode = resolved.code.code;
       if (
         !input.regionalQuote && !promotionCode &&
         resolved.code.promotion_code &&
@@ -197,7 +199,7 @@ export async function buyerRoutes(
       input.uiMode,
       guest,
       {
-        promotionCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote,
+        promotionCode, affiliateCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote,
         country: input.regionalQuote && readPolicy(tenant).enabled ? await countries.lookup(req) : undefined,
       },
     );
@@ -455,12 +457,13 @@ export async function buyerRoutes(
         tenant_id: tenant.id,
         customer_id: customer.id,
       });
+    const billingAvailable = !!customer.stripe_id && buyerBillingConfigured(config);
     const rows = await ownedLicenses();
     if (!rows.length)
       return {
         customer: { id: customer.id, email: customer.email },
         csrfToken,
-        billingAvailable: false,
+        billingAvailable,
         licenses: [],
       };
     const licenses = [];
@@ -569,7 +572,7 @@ export async function buyerRoutes(
     }
     return {
       customer: { id: customer.id, email: customer.email },
-      billingAvailable: !!customer.stripe_id && buyerBillingConfigured(config),
+      billingAvailable,
       csrfToken,
       licenses,
     };
@@ -609,13 +612,13 @@ export async function buyerRoutes(
       const p = z
         .object({ id: bounded, releaseId: z.string().uuid() })
         .parse(req.params);
-      const { db, tenant, auth } = context(req);
+      const { db, tenant, auth, licensing } = context(req);
       const { customer } = await auth.customer(req, false);
       const l = await db<License>("licenses")
         .where({ tenant_id: tenant.id, id: p.id, customer_id: customer.id })
         .first();
       check(l, 404, "not_found", "License not found.");
-      return artifact(req, reply, l, p.releaseId);
+      return artifact(req, reply, await licensing.effective(l), p.releaseId);
     },
   );
   api.post("/portal", { config: apiLimit(10) }, async (req) => {

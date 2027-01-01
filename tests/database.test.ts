@@ -143,6 +143,7 @@ test("SQLite migration preserves constraints and reruns without deleting records
       "024_bundle_offers",
       "025_platform_evolution",
       "026_regional_pricing",
+      "027_golive_hardening",
     ]);
     await assert.rejects(
       db("plans").insert({
@@ -158,6 +159,12 @@ test("SQLite migration preserves constraints and reruns without deleting records
     await assert.rejects(down(), /Restore a backup/);
     await assert.rejects(downIdentity(), /Restore a backup/);
     await assert.rejects(downEvolution(), /Restore a backup/);
+    const { up: upGoLive, down: downGoLive, config: goLiveConfig } = await import(
+      "../src/migrations/027_golive_hardening.ts"
+    );
+    assert.equal(goLiveConfig.transaction, false);
+    await upGoLive(db);
+    await assert.rejects(downGoLive(), /Restore a backup/);
     assert.equal((await db("products")).length, 1);
   } finally {
     await db.destroy();
@@ -481,6 +488,7 @@ test(
         { name: "024_bundle_offers" },
         { name: "025_platform_evolution" },
         { name: "026_regional_pricing" },
+        { name: "027_golive_hardening" },
       ]);
     } finally {
       try {
@@ -537,6 +545,7 @@ test("migration002 upgrades existing products without changing original migratio
       "024_bundle_offers",
       "025_platform_evolution",
       "026_regional_pricing",
+      "027_golive_hardening",
     ]);
     assert.equal(
       (await db("products").where({ id: "legacy" }).first()).plugin_basename,

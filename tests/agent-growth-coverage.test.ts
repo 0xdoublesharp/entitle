@@ -171,6 +171,7 @@ test("licensing and growth operations work through CLI and MCP over HTTP", async
         const checkout = {
           ...buyer,
           uiMode: "elements",
+          affiliateCode: "PARTNER20",
           renewLicenseId: licenseId,
         };
         const webhook = { url: "https://hooks.example.test/entitle", events };
@@ -290,6 +291,7 @@ test("licensing and growth operations work through CLI and MCP over HTTP", async
           ["license-update", { id: licenseId, siteAllowance: 0 }],
           ["analytics", { unknown: true }],
           ["checkout-create", { ...buyer, promotionCode: "SAVE 20" }],
+          ["checkout-create", { ...buyer, affiliateCode: "A" }],
           ["checkout-create", { ...buyer, renewLicenseId: "not-a-uuid" }],
           [
             "commerce-settings-update",

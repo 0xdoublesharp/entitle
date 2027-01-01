@@ -20,6 +20,7 @@ import {
 } from "../src/portability.ts";
 import { InMemoryArtifactStore } from "../src/storage.ts";
 import { hash } from "../src/crypto.ts";
+import { isolatedDatabase } from "./helpers/database.ts";
 
 const lifetime = Date.UTC(9999, 11, 31, 23, 59, 59);
 
@@ -213,6 +214,84 @@ test("a paid renewal replaces the old subscription without reissuing on an old e
   assert.equal(licenses[0].refund_revoked, 0);
   assert.equal((await db("emails").where({ kind: "license_key" })).length, 1);
 });
+
+for (const reversal of ["refund", "credit reversal", "dispute"]) {
+  test(`a ${reversal} on a superseded subscription removes only its remaining coverage and seats on replay`, async (t) => {
+    const { db, close } = await isolatedDatabase("sqlite::memory:");
+    t.after(close);
+    await migrate(db);
+    const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+    const licensing = new Licenses(db, "22".repeat(32), [], tenant);
+    await db("products").insert({ tenant_id: tenant.id, id: "product", slug: "product", name: "Product" });
+    for (const [name, seats] of [["Annual", 25], ["Monthly", 1]] as const) {
+      await db("plans").insert({
+        tenant_id: tenant.id, id: name, product_id: "product", name, site_allowance: seats, stripe_price_id: name,
+      });
+    }
+    const now = Date.now(), day = 86400000;
+    const annual: BillingSnapshot = {
+      subscriptionId: "sub_annual", customerId: "cus_buyer", email: "buyer@example.test",
+      billingStatus: "canceled", suspended: false, fullyRefunded: false,
+      grants: [{
+        id: "annual", invoiceId: "in_annual", priceId: "Annual", periodStart: now - day,
+        periodEnd: now + 364 * day, paidAt: now - day, settled: true,
+      }],
+      invoices: [{ invoiceId: "in_annual", currency: "usd", paidMinor: 50000, refundedMinor: 0 }],
+    };
+    if (reversal === "credit reversal") annual.invoices = [];
+    let current = annual;
+    const billing = new Billing(db, licensing, { snapshot: async () => current });
+    await billing.reconcile(annual.subscriptionId);
+    const original = await db("licenses").first();
+    current = {
+      ...annual, subscriptionId: "sub_monthly", renewLicenseId: original.id, billingStatus: "active",
+      grants: [{
+        id: "monthly", invoiceId: "in_monthly", priceId: "Monthly", periodStart: now,
+        periodEnd: now + 30 * day, paidAt: now, settled: true,
+      }],
+      invoices: [{ invoiceId: "in_monthly", currency: "usd", paidMinor: 1000, refundedMinor: 0 }],
+    };
+    await billing.reconcile(current.subscriptionId);
+    current = annual;
+    assert.equal((await db("licenses").first()).site_allowance, 25);
+    if (reversal === "refund") {
+      annual.invoices![0]!.refundedMinor = 100;
+      await billing.reconcile(annual.subscriptionId);
+      assert.equal((await db("licenses").first()).site_allowance, 25);
+      annual.invoices![0]!.refundedMinor = 50000;
+      annual.fullyRefunded = true;
+    } else if (reversal === "dispute") {
+      annual.suspended = true;
+      annual.invoices![0]!.disputed = true;
+    } else {
+      annual.grants = [];
+      annual.invoices = [];
+      annual.unsettledInvoiceIds = ["in_annual"];
+    }
+    await db("tenants").where({ id: tenant.id }).update({ suspended: 1 });
+    await billing.reconcile(annual.subscriptionId);
+    await billing.reconcile(annual.subscriptionId);
+    const renewed = await db("licenses").first();
+    assert.equal(Number(renewed.paid_through), now + 30 * day);
+    assert.equal(renewed.plan_id, "Monthly");
+    assert.equal(renewed.site_allowance, 1);
+    assert.equal(renewed.subscription_id, "sub_monthly");
+    assert.equal(renewed.refund_revoked, 0);
+    assert.equal(renewed.suspended, 0);
+    assert.equal(renewed.key_hash, original.key_hash);
+    assert.equal((await db("licenses")).length, 1);
+    assert.equal((await db("emails")).length, 1);
+    if (reversal === "dispute") {
+      annual.suspended = false;
+      annual.invoices![0]!.disputed = false;
+      await billing.reconcile(annual.subscriptionId);
+      const restored = await db("licenses").first();
+      assert.equal(restored.site_allowance, 25);
+      assert.equal(Number(restored.paid_through), now + 364 * day);
+      assert.equal(restored.subscription_id, "sub_monthly");
+    }
+  });
+}
 
 test("Stripe payment Checkout and bounded worker reconcile captured cash, disputes, and refunds", async (t) => {
   const db = createDb("sqlite::memory:");

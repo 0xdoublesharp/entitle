@@ -46,6 +46,7 @@ const historyTables = [
   "customers",
   "licenses",
   "grants",
+  "renewal_checkouts",
   "installations",
   "releases",
   "release_assets",

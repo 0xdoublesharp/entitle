@@ -1,3 +1,5 @@
+export const nonRenewingStatuses = ["canceled", "canceling"];
+
 interface LicenseFields {
   id: string;
   product_name: string;
@@ -15,6 +17,7 @@ export const licenseBillingLabel = (license: LicenseFields) => {
       ({
         active: "Active",
         canceled: "Canceled",
+        canceling: "Cancels at period end",
         cancelled: "Canceled",
         refunded: "Refunded",
         trialing: "Trial",

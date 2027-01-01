@@ -791,7 +791,7 @@ export const agentOperations: Record<string, Operation> = {
   },
   "checkout-create": {
     description:
-      "Start a buyer checkout session for a plan, optionally applying a promotion code or renewing an existing license in place.",
+      "Start a buyer checkout session for a plan, optionally applying a promotion code, affiliate code, or renewing an existing license in place.",
     schema: z
       .object({
         planId: id.max(200),
@@ -803,6 +803,7 @@ export const agentOperations: Record<string, Operation> = {
           .trim()
           .regex(/^[A-Za-z0-9_-]{1,64}$/)
           .optional(),
+        affiliateCode: z.string().trim().min(2).max(64).optional(),
         renewLicenseId: uuid.optional(),
       })
       .strict(),

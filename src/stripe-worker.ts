@@ -1,7 +1,7 @@
 import { countryConflict, marketSignals, regionalMetrics } from "./regional-pricing.ts";
 import type Stripe from "stripe";
 import type { StripeBilling } from "./stripe.ts";
-import { appliedInvoiceCredit, creditInvoiceTotal, merchantInvoiceLine, oneTimeTarget, settleMerchantGrants, type MerchantGrantCredit } from "./stripe.ts";
+import { appliedInvoiceCredit, creditInvoiceTotal, merchantBillingStatus, merchantInvoiceLine, oneTimeTarget, settleMerchantGrants, type MerchantGrantCredit } from "./stripe.ts";
 import { reconciliationLockId, type BillingEvent, type BillingSnapshot, type PaidGrant } from "./billing.ts";
 import { hash } from "./crypto.ts";
 import { check } from "./errors.ts";
@@ -27,10 +27,10 @@ type SnapshotPhase = "subscription" | "customer" | "invoices" | "invoice" |
   "payments" | "payment" | "charges" | "direct-charge" | "charge" | "disputes" |
   "balances" | "lines" | "refresh-subscription" | "refresh-customer" | "done";
 interface SnapshotState {
-  version: 3; subscriptionId: string; revision: number; identity: string; phase: SnapshotPhase;
+  version: 4; subscriptionId: string; revision: number; identity: string; phase: SnapshotPhase;
   customerId: string; email: string; billingStatus: string;
-  regionalCountry?: string | undefined; review?: boolean;
-  renewLicenseId?: string | undefined;
+  regionalCountry?: string | undefined; review?: boolean; invoiceDisputed?: boolean;
+  renewLicenseId?: string | undefined; renewalAttemptId?: string | undefined; affiliateCode?: string | undefined;
   invoicePage: Invoice[]; invoiceIndex: number; invoiceCursor: string | null;
   invoiceNext: string | null; invoiceMore: boolean;
   paymentPage: Payment[]; paymentIndex: number; paymentCursor: string | null;
@@ -51,11 +51,11 @@ function nextPage<T extends { id: string }>(page: Stripe.ApiList<T>) {
 }
 
 interface OneTimeState {
-  version: 3; target: string; revision: number; identity: string;
+  version: 4; target: string; revision: number; identity: string;
   phase: "session" | "customer" | "intent" | "charges" | "disputes" | "done";
   customerId: string; email: string; intentId?: string | undefined; priceId?: string | undefined;
   regionalCountry?: string | undefined; review?: boolean;
-  renewLicenseId?: string | undefined; currency: string;
+  renewLicenseId?: string | undefined; affiliateCode?: string | undefined; currency: string;
   checkout?: CheckoutEvidence;
   paid: number; refunded: number; paidAt: number; suspended: boolean;
   chargeCursor: string | null; chargeMore: boolean; seenCharges: string[];
@@ -69,7 +69,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
   const revision = turn ? Number((await source.db("locks")
     .where({ id: reconciliationLockId(source.tenant.id, target) }).first())?.version ?? 0) : 0;
   const initial: OneTimeState = {
-    version: 3, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
+    version: 4, target, revision, identity: turn ? providerIdentity(source) : "", phase: "session",
     customerId: "", email: "", currency: "", paid: 0, refunded: 0, paidAt: 0,
     suspended: false, chargeCursor: null, chargeMore: false, seenCharges: [], disputedCharges: [], disputeCursor: null,
   };
@@ -93,6 +93,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         state.customerId = providerId(session.customer) ?? "";
         state.regionalCountry = session.metadata?.regional_country;
         state.renewLicenseId = session.metadata?.renew_license_id || undefined;
+        state.affiliateCode = session.metadata?.affiliate_code || undefined;
         if (session.payment_status === "paid" && (session.amount_total ?? 0) > 0) {
           state.intentId = providerId(session.payment_intent);
           state.currency = session.currency ?? "";
@@ -108,7 +109,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         state.email = customer.deleted ? "" : customer.email ?? "";
         const checkout = state.checkout;
         if (state.intentId && state.priceId && state.currency) state.phase = "charges";
-        else if (checkout?.orderId && checkout.intentId && checkout.sessionStatus === "complete" && checkout.paymentStatus === "unpaid")
+        else if ((checkout?.orderId || state.renewLicenseId) && checkout?.intentId && checkout.sessionStatus === "complete" && checkout.paymentStatus === "unpaid")
           state.phase = "intent";
         else state.phase = "done";
         break;
@@ -188,6 +189,7 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
         const invoiceId = state.intentId ?? sessionId;
         return {
           subscriptionId: target, oneTimePaymentId: sessionId, renewLicenseId: state.renewLicenseId,
+          affiliateCode: state.affiliateCode,
           oneTimeSession: state.checkout,
           customerId: state.customerId, email: state.email, billingStatus: "lifetime",
           suspended: state.suspended, fullyRefunded: settled && state.refunded >= state.paid,
@@ -196,8 +198,10 @@ export async function oneTimeSnapshot(source: Source, target: string): Promise<B
             periodEnd: LIFETIME_PAID_THROUGH, paidAt: state.paidAt, settled,
           }] : [],
           invoices: settled ? [{
+            ...(state.suspended ? { disputed: true } : {}),
             ...regionalMetrics(state.regionalCountry, !!state.review),
             invoiceId, currency: state.currency, paidMinor: state.paid, refundedMinor: state.refunded,
+            paidAt: state.paidAt,
           }] : [],
         };
       }
@@ -213,7 +217,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
   const revision = Number((await source.db("locks")
     .where({ id: reconciliationLockId(source.tenant.id, subscriptionId) }).first())?.version ?? 0);
   const initial: SnapshotState = {
-    version: 3, subscriptionId, revision, identity: providerIdentity(source), phase: "subscription", customerId: "", email: "", billingStatus: "",
+    version: 4, subscriptionId, revision, identity: providerIdentity(source), phase: "subscription", customerId: "", email: "", billingStatus: "",
     invoicePage: [], invoiceIndex: 0, invoiceCursor: null, invoiceNext: null, invoiceMore: false,
     paymentPage: [], paymentIndex: 0, paymentCursor: null, paymentNext: null, paymentMore: false,
     chargePage: [], chargeIndex: 0, chargeCursor: null, chargeNext: null, chargeMore: false,
@@ -237,9 +241,11 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
       case "refresh-subscription": {
         const sub = await read((options) => source.stripe.subscriptions.retrieve(subscriptionId, {}, options));
         state.customerId = providerId(sub.customer)!;
-        state.billingStatus = sub.status;
+        state.billingStatus = merchantBillingStatus(sub);
         state.regionalCountry = sub.metadata?.regional_country;
         state.renewLicenseId = sub.metadata?.renew_license_id || undefined;
+        state.renewalAttemptId = sub.metadata?.renewal_attempt_id || undefined;
+        state.affiliateCode = sub.metadata?.affiliate_code || undefined;
         state.phase = state.phase === "subscription" ? "customer" : "refresh-customer";
         break;
       }
@@ -275,6 +281,7 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
           state.settled = true;
           state.paymentCursor = null;
           state.review = false;
+          state.invoiceDisputed = false;
           state.refunded = 0;
           state.phase = "payments";
         } else if (invoice.creditTotal > 0) {
@@ -311,9 +318,11 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
           } else {
             state.fullyRefunded ||= state.refunded >= invoice!.amount;
             facts.push({ kind: "invoices", id: invoice!.id, value: {
+              ...(state.invoiceDisputed ? { disputed: true } : {}),
               ...regionalMetrics(state.regionalCountry, !!state.review),
               invoiceId: invoice!.id, currency: invoice!.currency,
               paidMinor: invoice!.amount, refundedMinor: Math.min(invoice!.amount, state.refunded),
+              paidAt: invoice!.paidAt,
             } });
             state.lineCursor = null;
             state.phase = "lines";
@@ -371,8 +380,9 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
           charge: selected!.id, limit: 100, ...cursor(state.disputeCursor),
         }, options));
         const next = nextPage(page);
-        state.suspended ||= (!state.disputeCursor && page.data.length === 0) ||
+        state.invoiceDisputed ||= (!state.disputeCursor && page.data.length === 0) ||
           page.data.some((item) => !["won", "warning_closed"].includes(item.status));
+        state.suspended ||= state.invoiceDisputed;
         if (page.has_more) state.disputeCursor = next;
         else { state.chargeIndex++; state.phase = "charge"; }
         break;
@@ -414,6 +424,8 @@ export async function workerSnapshot(source: Source, subscriptionId: string): Pr
         turn.beginApply();
         return { subscriptionId, customerId: state.customerId, email: state.email,
           billingStatus: state.billingStatus, renewLicenseId: state.renewLicenseId,
+          renewalAttemptId: state.renewalAttemptId,
+          affiliateCode: state.affiliateCode,
           suspended: state.suspended, fullyRefunded: state.fullyRefunded,
           ...settleMerchantGrants(
             await turn.facts<PaidGrant>(slot, "grants"),

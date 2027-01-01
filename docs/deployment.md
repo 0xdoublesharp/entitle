@@ -537,6 +537,14 @@ repository owns the durable transaction journal, recovery, provisioning and
 operator runbook. A failed or interrupted worker stop retains the journal and
 refuses to start another worker.
 
+Entitle 0.3.0 includes migrations 026 and 027. Migration 026 adds opt-in
+regional pricing and regional invoice metrics. Migration 027 adds nullable
+`grants.price_id` and `grants.subscription_id`, nullable
+`release_install_reports.installation_row_id` (width 150), and the
+`renewal_checkouts` reservation table, and backfills unambiguous pre-027
+regional grant prices and rollout installation row identities. Schedule the
+stopped-writer procedure below before serving this version on an earlier schema.
+
 Entitle 0.2.0 includes migration 025. It adds release channels and rollout
 state, installation reports, plan and license features, publisher signing keys,
 pairings, team invitations, affiliate records and integration telemetry.

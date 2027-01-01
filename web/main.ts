@@ -63,10 +63,9 @@ function canRenewLicense(license: License) {
     !license.suspended &&
     license.billing_status !== "lifetime" &&
     (license.provenance === "complimentary" ||
-      ["canceled", "incomplete_expired", "unpaid"].includes(
+      ["canceled", "incomplete_expired"].includes(
         license.billing_status,
-      ) ||
-      !license.entitled)
+      ))
   );
 }
 
@@ -208,6 +207,9 @@ export function mountCustomerApp(
       const checkoutState = ref<CheckoutState>({ ...emptyCheckoutState });
       const payment = new CheckoutController(checkoutLoader, (state) => {
         checkoutState.value = state;
+        const bundle = purchaseInReview.value?.bundle;
+        if (bundle && (state.expired || state.phase === "complete"))
+          bundleAttempts.delete(bundle.attemptKey);
       });
       const interactionBusy = () =>
         !!busy.value || checkoutState.value.phase === "submitting";
@@ -246,6 +248,10 @@ export function mountCustomerApp(
           : selectedBundleProducts.value.filter((item) => item !== id);
       };
       const prefilledPromotionCode = query.get("promo")?.trim() ?? "";
+      const affiliateCode =
+        [query.get("affiliate"), query.get("ref")]
+          .map((value) => value?.trim() ?? "")
+          .find((value) => /^[A-Za-z0-9_-]{2,64}$/.test(value)) ?? "";
       const promotionCode = ref(prefilledPromotionCode);
       const renewLicenseId = ref("");
       let requestedRenewal = query.get("renew");
@@ -522,11 +528,34 @@ export function mountCustomerApp(
           checkoutState.value = { ...emptyCheckoutState, phase: "loading" };
           let result: ElementsCheckout | { url: string };
           try {
-            result = await api.post<ElementsCheckout | { url: string }>(
-              purchase.path,
-              purchase.body,
-              false,
-            );
+            const body = { ...purchase.body };
+            if (purchase.bundle) {
+              const { attemptKey } = purchase.bundle;
+              const requestId = bundleAttempts.get(attemptKey) ?? crypto.randomUUID();
+              bundleAttempts.set(attemptKey, requestId);
+              body.requestId = requestId;
+            }
+            const send = () =>
+              api.post<ElementsCheckout | { url: string }>(
+                purchase.path,
+                body,
+                false,
+              );
+            try {
+              result = await send();
+            } catch (failure) {
+              const dropAffiliate =
+                Boolean(body.affiliateCode) &&
+                failure instanceof ApiError &&
+                (failure.code === "affiliate_code_not_found" ||
+                  failure.code === "affiliate_code_product_mismatch" ||
+                  (!body.promotionCode &&
+                    (failure.code === "invalid_promotion_code" ||
+                      failure.code === "zero_amount_promotion")));
+              if (!dropAffiliate || revision !== checkoutRevision) throw failure;
+              delete body.affiliateCode;
+              result = await send();
+            }
           } catch (failure) {
             if (revision !== checkoutRevision) return;
             closeCheckout();
@@ -540,13 +569,12 @@ export function mountCustomerApp(
                 await fetchCatalog();
               } else if (
                 purchase.bundle &&
-                failure.code === "bundle_checkout_expired"
+                (failure.code === "bundle_checkout_expired" ||
+                  failure.code === "bundle_checkout_complete")
               ) {
                 bundleAttempts.delete(purchase.bundle.attemptKey);
-              } else if (
-                failure.code === "bundle_checkout_complete" && account.value
-              ) {
-                await fetchAccount();
+                if (failure.code === "bundle_checkout_complete" && account.value)
+                  await fetchAccount();
               }
             }
             throw failure;
@@ -592,6 +620,7 @@ export function mountCustomerApp(
             email: address,
             uiMode: "elements",
             ...(promo && !useRegional.value ? { promotionCode: promo } : {}),
+            ...(affiliateCode ? { affiliateCode } : {}),
             ...(renewingLicense.value
               ? { renewLicenseId: renewLicenseId.value }
               : {}),
@@ -621,8 +650,6 @@ export function mountCustomerApp(
           offer.revision,
           productIds,
         ]);
-        const requestId = bundleAttempts.get(attemptKey) ?? crypto.randomUUID();
-        bundleAttempts.set(attemptKey, requestId);
         beginCheckout({
           path: `/bundle-offers/${encodeURIComponent(offer.id)}/checkout`,
           email: address,
@@ -634,7 +661,6 @@ export function mountCustomerApp(
           },
           body: {
             revision: offer.revision,
-            requestId,
             productIds,
             email: address,
             uiMode: "elements",
@@ -846,9 +872,11 @@ export function mountCustomerApp(
             ? "Suspended"
             : license.billing_status === "lifetime"
               ? "Lifetime"
-              : license.entitled
-                ? "Active"
-                : "Expired";
+              : license.paid_through === 0 && license.provenance === "paid"
+                ? "Pending"
+                : license.entitled
+                  ? "Active"
+                  : "Expired";
       const renderLicense = (license: License) => {
         const lifetime = license.billing_status === "lifetime";
         const active = license.installations.filter(
@@ -935,7 +963,9 @@ export function mountCustomerApp(
                   { class: "capitalize" },
                   license.provenance === "complimentary"
                     ? "Complimentary · no subscription"
-                    : license.billing_status.replaceAll("_", " "),
+                    : license.billing_status === "canceling"
+                      ? "Cancels at period end"
+                      : license.billing_status.replaceAll("_", " "),
                 ),
               ]),
             ]),

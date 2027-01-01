@@ -1257,6 +1257,27 @@ export class CustomerAccounts {
       const orders = await this.bundleOrders(tx, customerId);
       check(!orders.some(bundleCanStillSettle), 409, "closure_record_unresolved",
         "Resolve pending bundle payments before redaction.");
+      if (licenses.length > 0) {
+        const now = Date.now();
+        const pendingRenewal = await tx("renewal_checkouts")
+          .where({ tenant_id: tenant })
+          .whereIn(
+            "license_id",
+            licenses.map((l) => l.id),
+          )
+          .andWhere(function () {
+            this.whereNotNull("stripe_session_id")
+              .orWhere("lease_until", ">", now)
+              .orWhere("updated_at", ">", now - 25 * 3600000);
+          })
+          .first("license_id");
+        check(
+          !pendingRenewal,
+          409,
+          "closure_record_unresolved",
+          "Resolve pending renewal checkouts before redaction.",
+        );
+      }
       const references = new Set([
         customer.id,
         customer.email,
@@ -1589,10 +1610,28 @@ export class CustomerAccounts {
       outbound_events: [],
       outbound_deliveries: [],
       bundle_orders: [],
+      renewal_checkouts: [],
     };
     const orders = await this.bundleOrders(tx, customerId);
     blockerRecords.bundle_orders = orders.filter(bundleCanStillSettle).map((order) => order.id);
     if (blockerRecords.bundle_orders.length) blockers.push("pending_bundle_payment");
+    if (licenses.length > 0) {
+      const now = Date.now();
+      blockerRecords.renewal_checkouts = await tx("renewal_checkouts")
+        .where({ tenant_id: tenant })
+        .whereIn(
+          "license_id",
+          licenses.map((l) => l.id),
+        )
+        .andWhere(function () {
+          this.whereNotNull("stripe_session_id")
+            .orWhere("lease_until", ">", now)
+            .orWhere("updated_at", ">", now - 25 * 3600000);
+        })
+        .pluck<string[]>("license_id");
+      if (blockerRecords.renewal_checkouts.length)
+        blockers.push("pending_renewal_checkout");
+    }
     blockerRecords.customers = customer.stripe_id ? [customerId] : [];
     blockerRecords.licenses = licenses
       .filter(
@@ -1845,18 +1884,51 @@ export class CustomerAccounts {
         };
       }
       const licenseIds = licenses.map((l) => l.id);
-      const installations = await tx("installations")
-        .where({ tenant_id: tenant })
-        .whereIn("license_id", licenseIds)
-        .select("id", "active", "installation_id");
-      const installationIds = installations.map((row) =>
-        String(row.installation_id),
-      );
-      if (installationIds.length > 0) {
+      const installations = await tx("installations as i")
+        .join("licenses as l", function () {
+          this.on("l.tenant_id", "i.tenant_id").andOn("l.id", "i.license_id");
+        })
+        .where({ "i.tenant_id": tenant })
+        .whereIn("i.license_id", licenseIds)
+        .select<{
+          id: string;
+          active: number;
+          installation_id: string;
+          product_id: string;
+        }[]>("i.id", "i.active", "i.installation_id", "l.product_id");
+      for (const installation of installations) {
+        const anon = `closed-${hash(`${tenant}:${customerId}:${installation.id}`)}`;
         await tx("release_install_reports")
-          .where({ tenant_id: tenant })
-          .whereIn("installation_id", installationIds)
-          .update({ installation_id: `closed-${hash(`${tenant}:${customerId}`)}` });
+          .where({ tenant_id: tenant, installation_row_id: installation.id })
+          .update({ installation_id: anon, installation_row_id: anon });
+        // For legacy reports without installation_row_id, only anonymize when
+        // no other customer owns an installation with the same client ID on that product.
+        const sharedByOther = await tx("installations as i")
+          .join("licenses as l", function () {
+            this.on("l.tenant_id", "i.tenant_id").andOn("l.id", "i.license_id");
+          })
+          .where({
+            "i.tenant_id": tenant,
+            "i.installation_id": installation.installation_id,
+            "l.product_id": installation.product_id,
+          })
+          .whereNot("l.customer_id", customerId)
+          .first("i.id");
+        if (!sharedByOther) {
+          await tx("release_install_reports")
+            .where({
+              tenant_id: tenant,
+              installation_id: installation.installation_id,
+            })
+            .whereNull("installation_row_id")
+            .whereIn(
+              "release_id",
+              tx("releases")
+                .where({ tenant_id: tenant, product_id: installation.product_id })
+                .select("id"),
+            )
+            .update({ installation_id: anon, installation_row_id: anon });
+        }
       }
       await tx("activation_pairings")
         .where({ tenant_id: tenant })
@@ -1891,6 +1963,11 @@ export class CustomerAccounts {
       await tx("login_tokens").where(scope).delete();
       await tx("sessions").where(scope).delete();
       await tx("licenses").where(scope).update({ internal_note: null });
+      if (licenseIds.length > 0)
+        await tx("renewal_checkouts")
+          .where({ tenant_id: tenant })
+          .whereIn("license_id", licenseIds)
+          .delete();
       await this.redactBundleCheckouts(tx, customerId);
       await tx("customers")
         .where({ tenant_id: tenant, id: customerId })

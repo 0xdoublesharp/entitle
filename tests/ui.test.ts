@@ -1035,6 +1035,30 @@ test("billing portal uses session CSRF and follows the server URL only after suc
   assert.deepEqual(server.redirects, ["https://billing.example.test/portal"]);
 });
 
+test("zero-license accounts show Manage billing only when billingAvailable is true", async () => {
+  await mount((fixture) => {
+    fixture.currentAccount = { ...account([]), billingAvailable: true };
+    fixture.on("POST", "/portal", () =>
+      Response.json({ url: "https://billing.example.test/held-portal" }),
+    );
+  });
+  await flush();
+  findButton("Manage billing ↗").click();
+  await flush();
+  assert.deepEqual(server.redirects, ["https://billing.example.test/held-portal"]);
+
+  await mount((fixture) => {
+    fixture.currentAccount = { ...account([]), billingAvailable: false };
+  });
+  await flush();
+  assert.equal(
+    [...dom.document.querySelectorAll("button")].some((b) =>
+      (b.textContent ?? "").includes("Manage billing"),
+    ),
+    false,
+  );
+});
+
 test("logout waits for server acknowledgement and hides the account only after success", async () => {
   const pending = deferred<Response>();
   await mount((fixture) => {

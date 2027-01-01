@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { lock, type DB, type Tx } from "./db.ts";
 import { check } from "./errors.ts";
+import { workerTurn } from "./worker-continuation.ts";
 
 const DAY_MS = 86400000;
 
@@ -407,8 +408,223 @@ export class Affiliates {
     };
   }
 
-  async resolveCode(rawCode: string, productId?: string) {
-    return this.resolveCodeIn(this.db, rawCode, productId);
+  async resolveCode(rawCode: string, productId?: string, tx: Tx = this.db) {
+    return this.resolveCodeIn(tx, rawCode, productId);
+  }
+
+  private async reverseRowIn(
+    tx: Tx,
+    row: AffiliateCommissionRow,
+    refundMinor?: number,
+  ): Promise<AffiliateCommissionRow> {
+    if (row.status === "reversed") return row;
+    const grossMinor = Number(row.gross_minor);
+    const currentCommission = Number(row.commission_minor);
+    if (refundMinor === undefined || refundMinor >= grossMinor) {
+      const reversedAt = this.now();
+      await tx("affiliate_commissions")
+        .where({ tenant_id: this.tenantId, id: row.id })
+        .update({ status: "reversed", reversed_at: reversedAt });
+      return { ...row, status: "reversed", reversed_at: reversedAt };
+    }
+    if (
+      refundMinor > 0 &&
+      (row.status === "pending" || row.status === "approved")
+    ) {
+      const affiliate = (await tx<AffiliateRow>("affiliates")
+        .where({ tenant_id: this.tenantId, id: row.affiliate_id })
+        .first())!;
+      const recomputed = computeCommissionMinor(
+        affiliate.commission_type,
+        Number(affiliate.commission_value),
+        grossMinor - refundMinor,
+      );
+      // Never allow a partial refund to increase an existing commission
+      // (e.g., if the affiliate's rate was raised after the order).
+      const commissionMinor = Math.min(currentCommission, recomputed);
+      if (commissionMinor !== currentCommission) {
+        await tx("affiliate_commissions")
+          .where({ tenant_id: this.tenantId, id: row.id })
+          .update({ commission_minor: commissionMinor });
+      }
+      return { ...row, commission_minor: commissionMinor };
+    }
+    return row;
+  }
+
+  async reconcileBillingCommissions(
+    tx: Tx,
+    input: {
+      affiliateCode?: string | undefined;
+      licenseId: string;
+      customerId: string;
+      productId: string;
+      invoices?: readonly {
+        invoiceId: string;
+        currency: string;
+        paidMinor: number;
+        refundedMinor: number;
+        paidAt?: number | undefined;
+        disputed?: boolean | undefined;
+      }[] | undefined;
+      grantPaidAt: ReadonlyMap<string, number>;
+      unsettledInvoiceIds?: readonly string[] | undefined;
+    },
+  ): Promise<void> {
+    const turn = workerTurn();
+    const byId = new Map<
+      string,
+      {
+        invoiceId: string;
+        currency: string;
+        paidMinor: number;
+        refundedMinor: number;
+        paidAt?: number | undefined;
+        disputed?: boolean | undefined;
+      }
+    >();
+    for (const invoice of input.invoices ?? []) {
+      turn?.work();
+      byId.set(invoice.invoiceId, invoice);
+    }
+    const unsettled = new Set(input.unsettledInvoiceIds ?? []);
+    const allRefs = [...new Set([...byId.keys(), ...unsettled])];
+    if (allRefs.length === 0) return;
+    const batchSize = 100;
+    const existingByRef = new Map<string, AffiliateCommissionRow>();
+    for (let i = 0; i < allRefs.length; i += batchSize) {
+      const batch = allRefs.slice(i, i + batchSize);
+      const query = tx<AffiliateCommissionRow>("affiliate_commissions")
+        .where({ tenant_id: this.tenantId })
+        .whereIn("order_reference", batch);
+      const rows = turn
+        ? await turn.rows<AffiliateCommissionRow>(query)
+        : await query;
+      for (const row of rows) existingByRef.set(row.order_reference, row);
+    }
+
+    // 1. Accrue commissions for settled cash invoices when an active code matches.
+    //    Never throw on revoked/paused/missing codes so paid buyer licenses always reconcile.
+    const rawCode = input.affiliateCode?.trim().toUpperCase();
+    const now = this.now();
+    if (rawCode && byId.size > 0) {
+      const cashInvoices = [...byId.values()]
+        .filter((inv) => inv.paidMinor > 0 && /^[a-z]{3}$/i.test(inv.currency))
+        .sort((a, b) => {
+          const pa = a.paidAt ?? input.grantPaidAt.get(a.invoiceId) ?? Number.MAX_SAFE_INTEGER;
+          const pb = b.paidAt ?? input.grantPaidAt.get(b.invoiceId) ?? Number.MAX_SAFE_INTEGER;
+          return pa - pb || a.invoiceId.localeCompare(b.invoiceId);
+        });
+      const hasUnrecordedEligible = cashInvoices.some(
+        (inv) =>
+          !existingByRef.has(inv.invoiceId) &&
+          !inv.disputed &&
+          inv.refundedMinor < inv.paidMinor &&
+          !unsettled.has(inv.invoiceId),
+      );
+      if (hasUnrecordedEligible) {
+        const code = await tx<AffiliateCodeRow>("affiliate_codes")
+          .where({ tenant_id: this.tenantId, code: rawCode, active: 1 })
+          .first();
+        const affiliate =
+          code && (code.product_id === null || code.product_id === input.productId)
+            ? await tx<AffiliateRow>("affiliates")
+                .where({
+                  tenant_id: this.tenantId,
+                  id: code.affiliate_id,
+                  status: "active",
+                })
+                .first()
+            : undefined;
+        if (code && affiliate) {
+          let hasLicenseCommission = false;
+          if (!affiliate.recurring) {
+            const existingForLicense = await tx<AffiliateCommissionRow>("affiliate_commissions")
+              .where({
+                tenant_id: this.tenantId,
+                license_id: input.licenseId,
+                affiliate_code_id: code.id,
+              })
+              .first("id");
+            hasLicenseCommission = Boolean(existingForLicense);
+          }
+          // Non-recurring affiliates attribute only the chronologically initial
+          // cash invoice, even if that invoice was refunded or disputed before
+          // first reconciliation and a later renewal is already paid.
+          const pool = affiliate.recurring
+            ? cashInvoices
+            : cashInvoices.slice(0, 1);
+          for (const inv of pool) {
+            turn?.work();
+            if (
+              existingByRef.has(inv.invoiceId) ||
+              inv.disputed ||
+              inv.refundedMinor >= inv.paidMinor ||
+              unsettled.has(inv.invoiceId)
+            )
+              continue;
+            if (!affiliate.recurring && hasLicenseCommission) continue;
+            const row: AffiliateCommissionRow = {
+              id: randomUUID(),
+              tenant_id: this.tenantId,
+              affiliate_id: affiliate.id,
+              affiliate_code_id: code.id,
+              license_id: input.licenseId,
+              customer_id: input.customerId,
+              order_reference: inv.invoiceId,
+              currency: inv.currency.toLowerCase(),
+              gross_minor: inv.paidMinor,
+              commission_minor: computeCommissionMinor(
+                affiliate.commission_type,
+                Number(affiliate.commission_value),
+                inv.paidMinor,
+              ),
+              status: Number(affiliate.hold_days) === 0 ? "approved" : "pending",
+              available_at: now + Number(affiliate.hold_days) * DAY_MS,
+              paid_at: null,
+              reversed_at: null,
+              created_at: now,
+            };
+            await tx("affiliate_commissions").insert(row);
+            existingByRef.set(inv.invoiceId, row);
+            hasLicenseCommission = true;
+          }
+        }
+      }
+    }
+
+    // 2. Reconcile existing commissions against refunds, disputes, and won-dispute restorations,
+    //    even if affiliate_code metadata is absent or the affiliate was later paused/revoked.
+    for (const [invoiceId, row] of existingByRef) {
+      turn?.work();
+      const inv = byId.get(invoiceId);
+      if (unsettled.has(invoiceId) || inv?.disputed) {
+        await this.reverseRowIn(tx, row, undefined);
+      } else if (inv && inv.paidMinor > 0 && inv.refundedMinor >= inv.paidMinor) {
+        await this.reverseRowIn(tx, row, inv.refundedMinor);
+      } else if (inv && inv.paidMinor > 0 && inv.refundedMinor < inv.paidMinor) {
+        if (row.status === "reversed") {
+          const restoredStatus: CommissionStatus =
+            row.paid_at !== null
+              ? "paid"
+              : Number(row.available_at) <= now
+                ? "approved"
+                : "pending";
+          const restored: AffiliateCommissionRow = {
+            ...row,
+            status: restoredStatus,
+            reversed_at: null,
+          };
+          await tx("affiliate_commissions")
+            .where({ tenant_id: this.tenantId, id: row.id })
+            .update({ status: restoredStatus, reversed_at: null });
+          if (inv.refundedMinor > 0)
+            await this.reverseRowIn(tx, restored, inv.refundedMinor);
+        } else if (inv.refundedMinor > 0) {
+          await this.reverseRowIn(tx, row, inv.refundedMinor);
+        }
+      }
+    }
   }
 
   async recordCommission(
@@ -474,35 +690,7 @@ export class Affiliates {
         .where({ tenant_id: this.tenantId, order_reference: orderReference })
         .first();
       if (!row) return null;
-      if (row.status === "reversed") return row;
-      if (refundMinor === undefined || refundMinor >= row.gross_minor) {
-        const reversedAt = this.now();
-        await tx("affiliate_commissions")
-          .where({ tenant_id: this.tenantId, id: row.id })
-          .update({ status: "reversed", reversed_at: reversedAt });
-        return { ...row, status: "reversed", reversed_at: reversedAt };
-      }
-      if (
-        refundMinor > 0 &&
-        (row.status === "pending" || row.status === "approved")
-      ) {
-        const affiliate = (await tx<AffiliateRow>("affiliates")
-          .where({ tenant_id: this.tenantId, id: row.affiliate_id })
-          .first())!;
-        const recomputed = computeCommissionMinor(
-          affiliate.commission_type,
-          affiliate.commission_value,
-          row.gross_minor - refundMinor,
-        );
-        // Never allow a partial refund to increase an existing commission
-        // (e.g., if the affiliate's rate was raised after the order).
-        const commissionMinor = Math.min(row.commission_minor, recomputed);
-        await tx("affiliate_commissions")
-          .where({ tenant_id: this.tenantId, id: row.id })
-          .update({ commission_minor: commissionMinor });
-        return { ...row, commission_minor: commissionMinor };
-      }
-      return row;
+      return this.reverseRowIn(tx, row, refundMinor);
     });
   }
 

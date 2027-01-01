@@ -1,9 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { testConcurrency } from "../scripts/run-tests.ts";
 import {
   coverageFailures,
   type CoverageSummary,
 } from "../scripts/coverage-gate.ts";
+
+test("test workers respect CPU and broker limits and serialize shared databases", () => {
+  assert.equal(testConcurrency({}, 12), 4);
+  assert.equal(testConcurrency({}, 2), 2);
+  assert.equal(testConcurrency({ COMPUTE_JOBS: "2", ENTITLE_TEST_CONCURRENCY: "8" }, 12), 2);
+  assert.equal(testConcurrency({ ENTITLE_TEST_CONCURRENCY: "1" }, 12), 1);
+  assert.equal(testConcurrency({ TEST_DATABASE_URL: "sqlite:shared", ENTITLE_TEST_CONCURRENCY: "4" }, 12), 1);
+  for (const value of ["0", "-2", "2.5", "many"]) {
+    assert.throws(() => testConcurrency({ ENTITLE_TEST_CONCURRENCY: value }), /positive integers/);
+  }
+});
+
 const covered = {
   coveredLinePercent: 100,
   coveredBranchPercent: 100,

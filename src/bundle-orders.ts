@@ -464,6 +464,10 @@ export async function openBundleCheckout(
       });
     });
     check(session.status !== "expired", 409, "bundle_checkout_expired", "This checkout expired. Start another checkout to purchase the bundle.");
+    // A completed Checkout session can still be waiting for a delayed payment.
+    // Keep retries bound to this order until the payment settles or fails.
+    check(session.status === "open" || (session.status === "complete" && session.payment_status !== "unpaid"),
+      409, "bundle_checkout_pending", "The earlier payment is still being verified.");
     check(session.status === "open", 409, "bundle_checkout_complete", "This checkout has completed. Sign in to check for your licenses.");
     return session;
   } finally {

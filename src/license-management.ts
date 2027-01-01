@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { matchesLicenseSearch } from "../packages/shared/license-search.ts";
+import { matchesLicenseSearch, nonRenewingStatuses } from "../packages/shared/license-search.ts";
 import { recordBusinessEvent } from "./business-events.ts";
 import { lock, type DB, type License } from "./db.ts";
 import { check } from "./errors.ts";
@@ -120,7 +120,7 @@ function licenseState(
   const revoked = !!license.revoked || !!license.refund_revoked;
   const suspended = !!license.suspended;
   const lifetime = license.billing_status === "lifetime";
-  const canceled = license.billing_status === "canceled";
+  const canceled = nonRenewingStatuses.includes(license.billing_status);
   const entitled = Number.isFinite(end) && end > now && !revoked && !suspended;
   return {
     active: entitled,
@@ -158,6 +158,7 @@ function sellerLicenseSummary(
     expires_at: row.expires_at == null ? null : Number(row.expires_at),
     access_ends_at: entitlementEnd(row),
     revoked: state.revoked,
+    manual_revoked: !!row.revoked,
     refund_revoked: row.refund_revoked,
     suspended: state.suspended,
     issued_at: row.issued_at == null ? null : Number(row.issued_at),
@@ -250,12 +251,10 @@ export async function listSellerLicenses(
     if (cursor !== undefined) batch.where("l.id", ">", cursor);
     const rows = await batch;
     const { status, expiringWithinDays } = filters;
-    const matchingRows = status
-      ? rows.filter((row) => licenseState(row, now, expiringWithinDays)[status])
-      : rows;
-    const effective = await effectiveLicenses(matchingRows, db, tenantId, now);
+    const effective = await effectiveLicenses(rows, db, tenantId, now);
     for (const { license: row, planName } of effective) {
       const state = licenseState(row, now, expiringWithinDays);
+      if (status && !state[status]) continue;
       const license = sellerLicenseSummary(row, state, planName);
       if (search && !matchesLicenseSearch(license, search)) continue;
       matches.push(license);
@@ -394,7 +393,7 @@ export async function updateSellerLicense(
     const [result] = await effectiveLicenses([row], tx, tenantId, now);
     const summary = sellerLicenseSummary(
       result!.license,
-      licenseState(row, now, 30),
+      licenseState(result!.license, now, 30),
       result!.planName,
     );
     await addInstallationCounts(tx, tenantId, [summary], exemptSuffixes);

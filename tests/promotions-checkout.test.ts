@@ -41,10 +41,13 @@ test("checkout reads current promotion settings and attaches only one discount m
     stripe_id: "cus_buyer",
   };
   await db("customers").insert(customer);
+  await db("products").insert({ tenant_id: tenant.id, id: plan.product_id, name: "Product", slug: "product" });
+  await db("plans").insert(plan);
   const sessions: Stripe.Checkout.SessionCreateParams[] = [];
   const price = {
     active: true,
     type: "recurring",
+    currency: "usd",
     unit_amount: 1000,
     recurring: { interval: "year", interval_count: 1 },
   };
@@ -61,7 +64,9 @@ test("checkout reads current promotion settings and attaches only one discount m
         promotionReads++;
         assert.equal(input.active, true);
         assert.equal(input.limit, 1);
-        assert.deepEqual(input.expand, ["data.promotion.coupon"]);
+        assert.deepEqual(input.expand, [
+          "data.promotion.coupon", "data.promotion.coupon.currency_options", "data.promotion.coupon.applies_to",
+        ]);
         return {
           data: [
             {
@@ -128,12 +133,57 @@ test("checkout reads current promotion settings and attaches only one discount m
     status: 409,
     code: "zero_amount_promotion",
   });
-  coupon = { valid: true, amount_off: 1000 };
+  coupon = { valid: true, amount_off: 1000, currency: "usd" };
   await assert.rejects(checkout("SALE30"), {
     status: 409,
     code: "zero_amount_promotion",
   });
   assert.equal(sessions.length, 3);
+});
+
+test("hosted lifetime fees use the discounted price in the plan currency", async (t) => {
+  const db = createDb("sqlite::memory:");
+  t.after(() => db.destroy());
+  await migrate(db);
+  await db("tenants").where({ id: "primary" }).update({
+    stripe_account_id: "acct_merchant", stripe_status: "connected", allow_promotion_codes: 1,
+  });
+  const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  const source = new StripeBilling(db, loadConfig({
+    DEPLOYMENT_MODE: "hosted", APP_SECRET: "22".repeat(32), OPERATOR_TOKEN: "x".repeat(32),
+    HOSTED_APPLICATION_FEE_PERCENT: "5",
+  }), tenant);
+  const item = { ...plan, billing_interval: "lifetime", unit_amount: 29900, currency: "usd" };
+  await db("products").insert({ tenant_id: tenant.id, id: plan.product_id, name: "Product", slug: "product" });
+  await db("plans").insert(item);
+  await db("customers").insert({ tenant_id: tenant.id, id: "buyer", email: "buyer@example.test", stripe_id: "cus_buyer" });
+  let coupon: object = { percent_off: 50 };
+  const sessions: Stripe.Checkout.SessionCreateParams[] = [];
+  source.stripe = {
+    prices: { retrieve: async () => ({ ...item, active: true, type: "one_time" }) },
+    promotionCodes: { list: async () => ({
+      data: [{ id: "promo_sale", code: "SAVE", active: true, promotion: { coupon: { valid: true, ...coupon } } }],
+    }) },
+    checkout: { sessions: { create: async (input: Stripe.Checkout.SessionCreateParams) => {
+      sessions.push(input);
+      return { url: "https://checkout.stripe.com/local" };
+    } } },
+  } as unknown as Stripe;
+  const feeAfterCode = async (promotionCode?: string) => {
+    await source.checkout(item, "buyer@example.test", "buyer", "hosted", {}, { promotionCode });
+    return sessions.at(-1)?.payment_intent_data?.application_fee_amount;
+  };
+  assert.equal(await feeAfterCode("SAVE"), 748);
+  coupon = { amount_off: 29000, currency: "usd" };
+  assert.equal(await feeAfterCode("SAVE"), 45);
+  coupon = { amount_off: 31000, currency: "cad", currency_options: { usd: { amount_off: 2000 } } };
+  assert.equal(await feeAfterCode("SAVE"), 1395);
+  coupon = { amount_off: 100, currency: "eur" };
+  await assert.rejects(feeAfterCode("SAVE"), { code: "invalid_promotion_code" });
+  coupon = { percent_off: 50, applies_to: { products: ["prod_other"] } };
+  await assert.rejects(feeAfterCode("SAVE"), { code: "invalid_promotion_code" });
+  assert.equal(await feeAfterCode(), 1495);
+  assert.equal(sessions.at(-1)?.allow_promotion_codes, false);
 });
 
 test("seller settings, lifetime prices, and promotion summaries reach the buyer catalog", async (t) => {

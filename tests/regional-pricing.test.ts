@@ -14,9 +14,11 @@ import {
 import { loadConfig } from "../src/config.ts";
 import { migrate, type Plan, type Tenant } from "../src/db.ts";
 import { up, down } from "../src/migrations/026_regional_pricing.ts";
+import { up as upGolive } from "../src/migrations/027_golive_hardening.ts";
 import { Billing } from "../src/billing.ts";
 import { StripeBilling } from "../src/stripe.ts";
 import { Licenses } from "../src/licensing.ts";
+import { tenantAnalytics } from "../src/metrics.ts";
 import { isolatedDatabase } from "./helpers/database.ts";
 
 const policy = { ...defaultRegionalPolicy(), enabled: true };
@@ -329,6 +331,202 @@ for (const term of ["month", "year", "lifetime"]) {
         [{ plan_id: "plan", site_allowance: 4 }],
       );
       assert.equal((await db("invoice_metrics").first()).regional_review, 1);
+      const analytics = await tenantAnalytics(db, tenant, now);
+      if (lifetime) {
+        assert.deepEqual(analytics.recurringByCurrency, []);
+      } else {
+        const expectedMrr = term === "month" ? amount : Math.round(amount / 12);
+        const expectedArr = term === "month" ? amount * 12 : amount;
+        assert.deepEqual(analytics.recurringByCurrency, [
+          {
+            currency,
+            mrrMinor: String(expectedMrr),
+            arrMinor: String(expectedArr),
+            activeSubscriptions: 1,
+          },
+        ]);
+      }
     },
   );
 }
+
+test("recurring revenue follows the active replacement subscription rather than an overlapping higher-seat plan", async (t) => {
+  const { db, close } = await isolatedDatabase("sqlite::memory:");
+  t.after(close);
+  await migrate(db);
+  await db("products").insert({
+    tenant_id: "primary",
+    id: "plugin",
+    slug: "plugin",
+    name: "Plugin",
+  });
+  const bigPlan: Plan = {
+    ...plan,
+    id: "plan_big",
+    name: "Agency",
+    stripe_price_id: "price_big",
+    billing_interval: "month",
+    currency: "usd",
+    unit_amount: 9900,
+    site_allowance: 10,
+  };
+  const smallPlan: Plan = {
+    ...plan,
+    id: "plan_small",
+    name: "Starter",
+    stripe_price_id: "price_small",
+    billing_interval: "month",
+    currency: "usd",
+    unit_amount: 4900,
+    site_allowance: 2,
+  };
+  await db("plans").insert([bigPlan, smallPlan]);
+  await db("regional_prices").insert({
+    tenant_id: "primary",
+    id: "price_small_inr",
+    plan_id: "plan_small",
+    currency: "inr",
+    unit_amount: 349900,
+  });
+  const tenant = (await db<Tenant>("tenants").where({ id: "primary" }).first())!;
+  const licensing = new Licenses(db, "42".repeat(32), [], tenant);
+  const now = Date.now();
+
+  // Initial 10-seat USD subscription, then canceled with remaining paid time.
+  let currentSub = "sub_big";
+  const billing = new Billing(db, licensing, {
+    snapshot: async () =>
+      currentSub === "sub_big"
+        ? {
+            subscriptionId: "sub_big",
+            customerId: "cus_overlap",
+            email: "overlap@example.test",
+            billingStatus: "canceled",
+            suspended: false,
+            fullyRefunded: false,
+            grants: [
+              {
+                id: "g_big",
+                invoiceId: "in_big",
+                priceId: "price_big",
+                periodStart: now - 10 * 86400000,
+                periodEnd: now + 20 * 86400000,
+                paidAt: now - 10 * 86400000,
+                settled: true,
+              },
+            ],
+            invoices: [{ invoiceId: "in_big", currency: "usd", paidMinor: 9900, refundedMinor: 0 }],
+          }
+        : {
+            subscriptionId: "sub_small_inr",
+            customerId: "cus_overlap",
+            email: "overlap@example.test",
+            billingStatus: "active",
+            renewLicenseId: licId,
+            suspended: false,
+            fullyRefunded: false,
+            grants: [
+              {
+                id: "g_small",
+                invoiceId: "in_small",
+                priceId: "price_small_inr",
+                periodStart: now - 1000,
+                periodEnd: now + 30 * 86400000,
+                paidAt: now - 1000,
+                settled: true,
+              },
+            ],
+            invoices: [
+              {
+                invoiceId: "in_small",
+                currency: "inr",
+                paidMinor: 349900,
+                refundedMinor: 0,
+                regionalCountry: "IN",
+              },
+            ],
+          },
+  });
+  let licId = "";
+  await billing.reconcile("sub_big");
+  licId = (await db("licenses").first()).id;
+  currentSub = "sub_small_inr";
+  await billing.reconcile("sub_small_inr");
+
+  const analytics = await tenantAnalytics(db, tenant, now);
+  // Overlapping entitlement preserves 10 seats, while recurring revenue reports the active INR plan.
+  assert.equal(analytics.byProduct[0]!.seatAllowance, 10);
+  assert.deepEqual(analytics.recurringByCurrency, [
+    {
+      currency: "inr",
+      mrrMinor: "349900",
+      arrMinor: String(349900 * 12),
+      activeSubscriptions: 1,
+    },
+  ]);
+
+  // Pre-027 regional grants with null price_id backfill during migration 027 without waiting for Stripe.
+  await db("grants").where({ id: "g_small" }).update({ price_id: null, subscription_id: null });
+  await upGolive(db);
+  assert.equal((await db("grants").where({ id: "g_small" }).first()).price_id, "price_small_inr");
+  const afterBackfill = await tenantAnalytics(db, tenant, now);
+  assert.deepEqual(afterBackfill.recurringByCurrency, [
+    {
+      currency: "inr",
+      mrrMinor: "349900",
+      arrMinor: String(349900 * 12),
+      activeSubscriptions: 1,
+    },
+  ]);
+
+  // Reversed direction: migrated higher-seat superseded regional plan replaced by lower-seat standard plan
+  // with null price_id must report the standard plan's USD amount rather than falling back to the superseded regional price.
+  await db("regional_prices").insert({
+    tenant_id: "primary",
+    id: "price_big_inr",
+    plan_id: "plan_big",
+    currency: "inr",
+    unit_amount: 699900,
+  });
+  await db("grants").where({ id: "g_big" }).update({ price_id: "price_big_inr", subscription_id: null });
+  await db("grants").where({ id: "g_small" }).update({ price_id: null, subscription_id: null });
+  await db("invoice_metrics").where({ invoice_id: "in_small" }).update({ regional_country: null, currency: "usd", paid_minor: 4900 });
+  const reversed = await tenantAnalytics(db, tenant, now);
+  assert.equal(reversed.byProduct[0]!.seatAllowance, 10);
+  assert.deepEqual(reversed.recurringByCurrency, [
+    {
+      currency: "usd",
+      mrrMinor: "4900",
+      arrMinor: String(4900 * 12),
+      activeSubscriptions: 1,
+    },
+  ]);
+
+  // Ambiguous historical regional prices with exclusive tax must not be misidentified by backfill
+  // or misreported in the catalog base currency; once canonical reconciliation writes price_id,
+  // exact EUR recurring revenue appears.
+  await db("regional_prices").insert([
+    { tenant_id: "primary", id: "price_small_eur_100", plan_id: "plan_small", currency: "eur", unit_amount: 10000 },
+    { tenant_id: "primary", id: "price_small_eur_120", plan_id: "plan_small", currency: "eur", unit_amount: 12000 },
+  ]);
+  await db("invoice_metrics")
+    .where({ invoice_id: "in_small" })
+    .update({ regional_country: "DE", currency: "eur", paid_minor: 12000 });
+  await upGolive(db);
+  assert.equal((await db("grants").where({ id: "g_small" }).first()).price_id, null);
+  const ambiguous = await tenantAnalytics(db, tenant, now);
+  assert.equal(ambiguous.retention.activeSubscriptions, 1);
+  assert.equal(ambiguous.byProduct[0]!.seatAllowance, 10);
+  assert.deepEqual(ambiguous.recurringByCurrency, []);
+
+  await db("grants").where({ id: "g_small" }).update({ price_id: "price_small_eur_100" });
+  const resolved = await tenantAnalytics(db, tenant, now);
+  assert.deepEqual(resolved.recurringByCurrency, [
+    {
+      currency: "eur",
+      mrrMinor: "10000",
+      arrMinor: String(10000 * 12),
+      activeSubscriptions: 1,
+    },
+  ]);
+});

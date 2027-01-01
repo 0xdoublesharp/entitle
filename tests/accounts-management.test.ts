@@ -38,6 +38,7 @@ import { up as lifetimeSchema } from "../src/migrations/023_licensing_commerce_g
 import { up as oidcSchema } from "../src/migrations/019_oidc_publishing.ts";
 import { up as bundleSchema } from "../src/migrations/024_bundle_offers.ts";
 import { up as evolutionSchema } from "../src/migrations/025_platform_evolution.ts";
+import { up as goliveSchema } from "../src/migrations/027_golive_hardening.ts";
 
 async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
   await db.migrate.latest({
@@ -60,6 +61,7 @@ async function migrateAccountsDb(db: ReturnType<typeof createDb>) {
   await oidcSchema(db);
   await bundleSchema(db);
   await evolutionSchema(db);
+  await goliveSchema(db);
 }
 
 const closureApproval = {
@@ -886,6 +888,53 @@ test("customer export includes the buyer's bundle orders and closure waits for p
   );
   assert.equal((await f.db("bundle_orders").where({ tenant_id, id: order }).first()).attempt_params, null);
   assert.equal((await f.db("bundle_orders").where({ tenant_id, id: unopened }).first()).status, "failed");
+});
+
+test("pending renewal checkouts block customer closure until resolved", async (t) => {
+  const f = await fixture(t);
+  await license(f, {
+    subscription_id: null,
+    billing_status: "canceled",
+    revoked: 1,
+  });
+  await f.db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: "license",
+    request_hash: hash("pending-renewal-closure"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_renewal_closure",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  const { request } = (await f.post("/closure", {}, "buyer-session", false)).json();
+  const approval = await f.customers.approveClosure("buyer", request.id, "operator", closureApproval);
+  assert.ok(approval.blockers.includes("pending_renewal_checkout"));
+  const inspection = await f.customers.inspectClosure("buyer", request.id);
+  assert.deepEqual(inspection.blockerRecords.renewal_checkouts, ["license"]);
+  const reconciliation = {
+    ...closureApproval,
+    reference: "reviewed renewal closure",
+    stripeCustomerId: null,
+    eventIds: [],
+    workIds: [],
+    auditIds: [],
+    outgoingEventIds: [],
+  };
+  await assert.rejects(
+    f.customers.reconcileClosure("buyer", request.id, "operator", reconciliation),
+    { code: "closure_record_unresolved" },
+  );
+  // An abandoned >25h null-session reservation no longer blocks closure and is cleaned up on approval.
+  await f.db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: "license" })
+    .update({ stripe_session_id: null, updated_at: Date.now() - 26 * 3600000 });
+  await f.customers.reconcileClosure("buyer", request.id, "operator", reconciliation);
+  assert.equal(
+    (await f.customers.approveClosure("buyer", request.id, "operator", closureApproval)).status,
+    "completed",
+  );
+  assert.equal((await f.db("renewal_checkouts").where({ tenant_id: "primary", license_id: "license" })).length, 0);
 });
 
 test("closure includes lifetime Checkout events and queued payment reconciliation in its review", async (t) => {

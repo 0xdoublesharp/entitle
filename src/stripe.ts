@@ -2,6 +2,7 @@ import { countryConflict, marketSignals, quote, readPolicy, regionalMetrics } fr
 import { regionalStripePrice } from "./regional-stripe.ts";
 import { appUrl } from "../packages/shared/app-path.ts";
 import Stripe from "stripe";
+import { hash } from "./crypto.ts";
 import { randomUUID } from "node:crypto";
 import type {
   BillingSnapshot,
@@ -15,7 +16,8 @@ import type { Config } from "./config.ts";
 import { AppError, check } from "./errors.ts";
 import { stripeApiVersion, stripeWorkerHttpClient, workerTurn } from "./worker-continuation.ts";
 import { oneTimeSnapshot, workerSnapshot, workerResolveSubscription } from "./stripe-worker.ts";
-import { licenseCanRenew } from "./licensing.ts";
+import { licenseCanRenew, subscriptionCanRenew } from "./licensing.ts";
+import { Affiliates } from "./affiliates.ts";
 import { openBundleCheckout, bundleSessionIds, type BundleCheckoutInput } from "./bundle-orders.ts";
 const id = (value: string | { id: string } | null | undefined) =>
   typeof value === "string" ? value : value?.id;
@@ -38,6 +40,26 @@ export function isSupportedPlanPrice(
 export function promotionCoupon(promotion: Stripe.PromotionCode) {
   const coupon = promotion.promotion?.coupon;
   return coupon !== null && typeof coupon === "object" ? coupon : null;
+}
+// A scheduled cancellation ends auto-renewal, but the subscription is
+// still live. Only a terminal cancellation permits a replacement checkout.
+export function merchantBillingStatus(
+  sub: Pick<Stripe.Subscription, "status" | "cancel_at_period_end"> & {
+    cancel_at?: number | null;
+    items?: { data: Array<{ current_period_end?: number | null }> };
+  },
+) {
+  if (sub.status !== "active" && sub.status !== "trialing") return sub.status;
+  if (sub.cancel_at_period_end) return "canceling";
+  if (
+    sub.cancel_at &&
+    Math.max(
+      0,
+      ...(sub.items?.data ?? []).map((item) => item.current_period_end ?? 0),
+    ) >= sub.cancel_at
+  )
+    return "canceling";
+  return sub.status;
 }
 export const oneTimeTarget = (session: Stripe.Checkout.Session) =>
   session.mode === "payment" ? `one_time:${session.id}` : null;
@@ -274,7 +296,7 @@ export class StripeBilling implements BillingSource {
       const settled = cashPaid || (creditTotal > 0 && appliedCredit >= creditTotal);
       if (!settled) unsettledInvoiceIds.push(invoice.id);
       if (cashPaid) {
-        let refunded = 0, review = false;
+        let refunded = 0, review = false, disputed = false;
         const seenCharges = new Set<string>();
         for await (const payment of this.stripe.invoicePayments.list(
           {
@@ -319,18 +341,21 @@ export class StripeBilling implements BillingSource {
               )) {
                 found = true;
                 if (!["won", "warning_closed"].includes(dispute.status))
-                  suspended = true;
+                  disputed = true;
               }
-              if (!found) suspended = true;
+              if (!found) disputed = true;
             }
           }
         }
+        suspended ||= disputed;
         invoices.push({
+          ...(disputed ? { disputed } : {}),
           invoiceId: invoice.id,
           ...regionalMetrics(sub.metadata?.regional_country, review),
           currency: invoice.currency,
           paidMinor: invoice.amount_paid,
           refundedMinor: Math.min(invoice.amount_paid, refunded),
+          paidAt: (invoice.status_transitions.paid_at ?? invoice.created) * 1000,
         });
         if (refunded >= invoice.amount_paid) fullyRefunded = true;
       }
@@ -356,8 +381,10 @@ export class StripeBilling implements BillingSource {
       // Missing provider email must not prevent unrelated subscriptions or an
       // already-known customer from reconciling. New issuance validates it.
       email: customer.deleted ? "" : (customer.email ?? ""),
-      billingStatus: sub.status,
+      billingStatus: merchantBillingStatus(sub),
       renewLicenseId: sub.metadata?.renew_license_id || undefined,
+      renewalAttemptId: sub.metadata?.renewal_attempt_id || undefined,
+      affiliateCode: sub.metadata?.affiliate_code || undefined,
       ...settleMerchantGrants(grants, credits, unsettledInvoiceIds),
       invoices,
       suspended,
@@ -597,8 +624,9 @@ export class StripeBilling implements BillingSource {
     authenticatedCustomerId?: string,
     uiMode: "hosted" | "elements" = "hosted",
     guest: GuestCheckout = {},
-    { promotionCode, renewLicenseId, country, regionalQuote }: {
-      promotionCode?: string | undefined; renewLicenseId?: string | undefined;
+    { promotionCode, affiliateCode, renewLicenseId, country, regionalQuote }: {
+      promotionCode?: string | undefined; affiliateCode?: string | undefined;
+      renewLicenseId?: string | undefined;
       country?: string | undefined; regionalQuote?: string | undefined;
     } = {},
   ) {
@@ -615,21 +643,32 @@ export class StripeBilling implements BillingSource {
     validateQuote(regional);
     check(!regional || !promotionCode, 409, "promotions_disabled",
       "Use the standard price to apply a promotion code.");
+    const renewalTarget = async (tx: Tx) => {
+      if (!renewLicenseId) return;
+      const license = await tx<License>("licenses")
+        .where({ tenant_id: this.tenant.id, id: renewLicenseId })
+        .first();
+      check(license && license.customer_id === authenticatedCustomerId, 404, "not_found", "License not found.");
+      check(license.product_id === plan.product_id, 409, "renewal_product_mismatch", "Choose a plan for the same product.");
+      check(licenseCanRenew(license, Date.now()), 409, "renewal_not_allowed", "This license is not eligible for renewal.");
+      return license;
+    };
     // Commit the local identity before HTTP so retries retain the same provider
     // idempotency key even if the network response or subsequent database write fails.
-    const { customer, created } = await this.db.transaction(async (tx) => {
+    const { customer, created, renewal } = await this.db.transaction(async (tx) => {
       await lock(tx, "billing", this.tenant.id);
-      if (renewLicenseId) {
-        const license = await tx<License>("licenses")
-          .where({ tenant_id: this.tenant.id, id: renewLicenseId })
-          .first();
-        check(license && license.customer_id === authenticatedCustomerId, 404, "not_found", "License not found.");
-        check(license.product_id === plan.product_id, 409, "renewal_product_mismatch", "Choose a plan for the same product.");
-        check(licenseCanRenew(license, Date.now()), 409, "renewal_not_allowed", "This license is not eligible for renewal.");
-      }
-      return this.checkoutBuyer(tx, email, authenticatedCustomerId, guest, { mustExist: !!renewLicenseId });
+      const renewal = await renewalTarget(tx);
+      const buyer = await this.checkoutBuyer(tx, email, authenticatedCustomerId, guest, { mustExist: !!renewLicenseId });
+      return { ...buyer, renewal };
     });
     if (created) guest.issueGuestClaim?.(customer.id);
+    // An expired paid period does not mean Stripe has stopped collecting.
+    if (renewal?.subscription_id) {
+      const previous = await this.stripe.subscriptions.retrieve(renewal.subscription_id, {}, this.options());
+      check(previous.id === renewal.subscription_id && id(previous.customer) === customer.stripe_id &&
+        subscriptionCanRenew(previous.status), 409, "renewal_not_allowed",
+        "Your subscription may still collect payment. Manage it from your billing page.");
+    }
     const price = await this.stripe.prices.retrieve(
       plan.stripe_price_id,
       {},
@@ -645,20 +684,38 @@ export class StripeBilling implements BillingSource {
     check(tenant, 404, "tenant_not_found", "Tenant was not found.");
     const tax = await this.checkoutTax(tenant, plan.product_id);
     if (regional) validateQuote(quote(readPolicy(tenant), plan, country));
+    const hostedFee = this.config.deploymentMode === "hosted" ? this.config.hostedApplicationFeePercent : 0;
+    const fixedFee = price.type === "one_time" && hostedFee > 0;
+    let feeBasis = regional?.unit_amount ?? price.unit_amount!;
     const allowPromoCodes = !regional && tenant.allow_promotion_codes === 1;
+    // Payment mode fixes fees at session creation and renewals reject $0
+    // completions; collect codes in the storefront so discounts validate upfront.
     let promotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
-      { allow_promotion_codes: allowPromoCodes };
+      { allow_promotion_codes: allowPromoCodes && !fixedFee && !renewal };
     if (promotionCode !== undefined) {
       check(allowPromoCodes, 409, "promotions_disabled", "Promotion codes are disabled for this workspace.");
       const { data } = await this.stripe.promotionCodes.list(
-        { code: promotionCode, active: true, limit: 1, expand: ["data.promotion.coupon"] },
+        { code: promotionCode, active: true, limit: 1, expand: [
+          "data.promotion.coupon", "data.promotion.coupon.currency_options", "data.promotion.coupon.applies_to",
+        ] },
         this.options(),
       );
       const promo = data.find((p) => p.active && p.code.toLowerCase() === promotionCode.toLowerCase());
       const coupon = promo && promotionCoupon(promo);
       check(promo && coupon?.valid === true, 400, "invalid_promotion_code", "Promotion code is invalid.");
+      const products = coupon.applies_to?.products;
+      check(!products?.length || products.includes(id(price.product)!), 400, "invalid_promotion_code",
+        "This promotion does not apply to this product.");
+      if (coupon.percent_off != null) {
+        feeBasis -= Math.round(feeBasis * coupon.percent_off / 100);
+      } else {
+        const amount = coupon.currency === price.currency
+          ? coupon.amount_off : coupon.currency_options?.[price.currency]?.amount_off;
+        check(amount != null, 400, "invalid_promotion_code", "This promotion does not apply to this currency.");
+        feeBasis -= amount;
+      }
       check(
-        coupon.percent_off !== 100 && (coupon.amount_off == null || coupon.amount_off < (price.unit_amount ?? 0)),
+        feeBasis > 0,
         409,
         "zero_amount_promotion",
         "Promotion codes must leave a positive amount due. Use complimentary licenses for free access.",
@@ -682,12 +739,30 @@ export class StripeBilling implements BillingSource {
       ? await regionalStripePrice(this, plan, price, regional).catch(regionalError)
       : plan.stripe_price_id;
     const stripeId = await this.checkoutStripeCustomer(customer);
+    let normalizedAffiliate: string | undefined;
+    const renewalLease = randomUUID();
+    let renewalClaim:
+      | { attemptId: string; sessionId: string | null; sameRequest: boolean; updatedAt: number }
+      | undefined;
     await this.db.transaction(async (tx) => {
       await lock(tx, "billing", this.tenant.id);
+      const active = await tx<Plan>("plans")
+        .where({ tenant_id: tenant.id, id: plan.id, stripe_price_id: plan.stripe_price_id })
+        .whereNull("archived_at").first();
+      check(active, 409, "plan_archived", "This plan is no longer available for new purchases.");
+      if (affiliateCode) {
+        normalizedAffiliate = (await new Affiliates(this.db, this.tenant.id).resolveCode(
+          affiliateCode, plan.product_id, tx,
+        )).code.code;
+      }
       if (regional) {
         const current = await tx<Tenant>("tenants").where({ id: tenant.id }).first();
-        const active = await tx<Plan>("plans").where({ tenant_id: tenant.id, id: plan.id }).whereNull("archived_at").first();
-        validateQuote(current && active ? quote(readPolicy(current), active, country) : undefined);
+        validateQuote(current ? quote(readPolicy(current), active, country) : undefined);
+      }
+      if (renewal) {
+        const current = await renewalTarget(tx);
+        check(current?.subscription_id === renewal.subscription_id, 409, "renewal_not_allowed",
+          "This license changed. Refresh your account before renewing.");
       }
       // Price and customer lookups happen outside SQL. Closure or reassignment
       // during either request must not open Checkout for the old identity.
@@ -704,52 +779,274 @@ export class StripeBilling implements BillingSource {
           authenticatedCustomerId ? "checkout_identity_conflict" : "login_required",
           "Sign in before purchasing another license.",
         );
+      if (renewal) {
+        const now = Date.now();
+        const requestHash = hash(JSON.stringify([
+          plan.id, priceId, uiMode, promotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
+        ]));
+          const prior = await tx("renewal_checkouts")
+            .where({ tenant_id: this.tenant.id, license_id: renewal.id })
+            .first<{
+              request_hash: string;
+              attempt_id: string;
+              stripe_session_id: string | null;
+              lease_until: number;
+              updated_at: number;
+            }>();
+          if (prior) {
+            check(
+              Number(prior.lease_until) <= now,
+              409,
+              "renewal_checkout_pending",
+              "Another renewal checkout is already opening for this license. Retry shortly.",
+            );
+            await tx("renewal_checkouts")
+              .where({ tenant_id: this.tenant.id, license_id: renewal.id })
+              .update({ lease_owner: renewalLease, lease_until: now + 180000 });
+            renewalClaim = {
+              attemptId: prior.attempt_id,
+              sessionId: prior.stripe_session_id,
+              sameRequest: prior.request_hash === requestHash,
+              updatedAt: Number(prior.updated_at),
+            };
+          } else {
+            const attemptId = randomUUID();
+            await tx("renewal_checkouts").insert({
+              tenant_id: this.tenant.id,
+              license_id: renewal.id,
+              request_hash: requestHash,
+              attempt_id: attemptId,
+              stripe_session_id: null,
+              lease_owner: renewalLease,
+              lease_until: now + 180000,
+              updated_at: now,
+            });
+            renewalClaim = { attemptId, sessionId: null, sameRequest: true, updatedAt: now };
+          }
+      }
     });
     const metadata = {
       product_id: plan.product_id,
       plan_id: plan.id,
       ...(regional ? { regional_country: regional.country } : {}),
       ...(renewLicenseId ? { renew_license_id: renewLicenseId } : {}),
+      ...(normalizedAffiliate ? { affiliate_code: normalizedAffiliate } : {}),
     };
-    const hostedFee = this.config.deploymentMode === "hosted"
-      ? this.config.hostedApplicationFeePercent
-      : 0;
-    const session = await this.stripe.checkout.sessions.create(
-      {
-        ...(price.type === "one_time"
-          ? {
-              mode: "payment" as const,
-              metadata,
-              payment_intent_data: {
-                metadata,
-                ...(hostedFee > 0
-                  ? { application_fee_amount: Math.round((regional?.unit_amount ?? price.unit_amount ?? 0) * hostedFee / 100) }
-                  : {}),
-              },
+    const fee = Math.round(feeBasis * hostedFee / 100);
+    const finish = (session: Stripe.Checkout.Session) => {
+      const response = this.checkoutResponse(session, uiMode);
+      return regional && uiMode === "elements" ? { ...response, regionalCountry: regional.country } : response;
+    };
+    const updateRenewalClaim = async (patch: Record<string, unknown>) => {
+      const now = Date.now();
+      const updated = await this.db("renewal_checkouts")
+        .where({
+          tenant_id: this.tenant.id,
+          license_id: renewal!.id,
+          lease_owner: renewalLease,
+        })
+        .andWhere("lease_until", ">", now)
+        .update({ ...patch, lease_until: now + 180000 });
+      check(
+        updated === 1,
+        409,
+        "renewal_checkout_pending",
+        "Another renewal checkout is already opening for this license. Retry shortly.",
+      );
+    };
+    try {
+      if (renewal && renewalClaim) {
+        const requestHash = hash(JSON.stringify([
+          plan.id, priceId, uiMode, promotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
+        ]));
+        if (renewalClaim.sessionId) {
+          let existing = await this.stripe.checkout.sessions.retrieve(
+            renewalClaim.sessionId, {}, this.options(),
+          );
+          if (existing.status === "open") {
+            if (renewalClaim.sameRequest) return finish(existing);
+            // Validate and extend lease ownership before expiring an open
+            // session so a stalled caller cannot expire an adopted session.
+            await updateRenewalClaim({});
+            try {
+              existing = await this.stripe.checkout.sessions.expire(
+                existing.id, {}, this.options(),
+              );
+            } catch {
+              existing = await this.stripe.checkout.sessions.retrieve(
+                renewalClaim.sessionId, {}, this.options(),
+              );
             }
-          : {
-              mode: "subscription" as const,
-              subscription_data: {
-                metadata,
-                ...(hostedFee > 0 ? { application_fee_percent: hostedFee } : {}),
-              },
-            }),
-        ...tax,
-        ...promotion,
-        ...(regional ? {
-          currency: regional.currency,
-          adaptive_pricing: { enabled: false },
-          billing_address_collection: "required" as const,
-          customer_update: { ...tax.customer_update, address: "auto" as const },
-        } : {}),
-        line_items: [{ price: priceId, quantity: 1 }],
-        customer: stripeId,
-        ...this.checkoutPresentation(uiMode),
-      },
-      this.options(),
-    ).catch(regionalError);
-    const response = this.checkoutResponse(session, uiMode);
-    return regional && uiMode === "elements" ? { ...response, regionalCountry: regional.country } : response;
+          }
+          check(
+            existing.status !== "open",
+            409,
+            "renewal_checkout_pending",
+            "A renewal checkout is already open for this license. Complete it or wait for it to expire.",
+          );
+          let terminallyDead = existing.status === "expired";
+          if (!terminallyDead && existing.status === "complete") {
+            const subId = existing.mode === "subscription" ? id(existing.subscription) : undefined;
+            const intentId = existing.mode === "payment" ? id(existing.payment_intent) : undefined;
+            const zeroCompleted =
+              existing.payment_status === "no_payment_required" &&
+              (existing.amount_total ?? 0) === 0;
+            if (zeroCompleted && (existing.mode === "payment" || !subId)) {
+              terminallyDead = true;
+            } else if (existing.payment_status === "unpaid" || zeroCompleted) {
+              if (subId) {
+                const sub = await this.stripe.subscriptions.retrieve(subId, {}, this.options());
+                terminallyDead = subscriptionCanRenew(sub.status);
+              } else if (intentId) {
+                const intent = await this.stripe.paymentIntents.retrieve(intentId, {}, this.options());
+                terminallyDead =
+                  intent.status === "canceled" ||
+                  (intent.status === "requires_payment_method" && intent.last_payment_error != null);
+              }
+            }
+          }
+          check(
+            terminallyDead,
+            409,
+            "renewal_checkout_pending",
+            "A renewal payment for this license is already being processed. Refresh your account shortly.",
+          );
+          const refreshedAt = Date.now();
+          renewalClaim = { attemptId: randomUUID(), sessionId: null, sameRequest: true, updatedAt: refreshedAt };
+          await updateRenewalClaim({
+            request_hash: requestHash,
+            attempt_id: renewalClaim.attemptId,
+            stripe_session_id: null,
+            updated_at: refreshedAt,
+          });
+        } else if (!renewalClaim.sameRequest) {
+          check(
+            Date.now() - renewalClaim.updatedAt >= 24 * 3600000,
+            409,
+            "renewal_checkout_pending",
+            "An earlier renewal checkout is still being verified. Retry shortly.",
+          );
+          const refreshedAt = Date.now();
+          renewalClaim = { attemptId: randomUUID(), sessionId: null, sameRequest: true, updatedAt: refreshedAt };
+          await updateRenewalClaim({
+            request_hash: requestHash,
+            attempt_id: renewalClaim.attemptId,
+            updated_at: refreshedAt,
+          });
+        } else {
+          // Verify and extend our lease right before creating a Stripe session.
+          await updateRenewalClaim({});
+        }
+      }
+      const subscriptionMetadata = renewalClaim
+        ? { ...metadata, renewal_attempt_id: renewalClaim.attemptId }
+        : metadata;
+      const createOptions = renewalClaim
+        ? { ...this.options(), idempotencyKey: `double-entitle-renewal-${this.tenant.id}-${renewalClaim.attemptId}` }
+        : this.options();
+      let session: Stripe.Checkout.Session;
+      try {
+        session = await this.stripe.checkout.sessions.create(
+          {
+            ...(price.type === "one_time"
+              ? {
+                  mode: "payment" as const,
+                  metadata,
+                  payment_intent_data: {
+                    metadata,
+                    ...(fee > 0 ? { application_fee_amount: fee } : {}),
+                  },
+                }
+              : {
+                  mode: "subscription" as const,
+                  subscription_data: {
+                    metadata: subscriptionMetadata,
+                    ...(hostedFee > 0 ? { application_fee_percent: hostedFee } : {}),
+                  },
+                }),
+            ...tax,
+            ...promotion,
+            ...(regional ? {
+              currency: regional.currency,
+              adaptive_pricing: { enabled: false },
+              billing_address_collection: "required" as const,
+              customer_update: { ...tax.customer_update, address: "auto" as const },
+            } : {}),
+            line_items: [{ price: priceId, quantity: 1 }],
+            customer: stripeId,
+            ...this.checkoutPresentation(uiMode),
+          },
+          createOptions,
+        );
+      } catch (error) {
+        if (
+          renewal &&
+          error instanceof Stripe.errors.StripeError &&
+          (error.statusCode ?? 0) >= 400 &&
+          (error.statusCode ?? 0) < 500 &&
+          error.statusCode !== 409 &&
+          error.statusCode !== 429
+        ) {
+          await this.db("renewal_checkouts")
+            .where({ tenant_id: this.tenant.id, license_id: renewal.id, lease_owner: renewalLease })
+            .whereNull("stripe_session_id")
+            .delete();
+        }
+        return regionalError(error);
+      }
+      if (renewal && session.id) {
+        const now = Date.now();
+        const saved = await this.db("renewal_checkouts")
+          .where({ tenant_id: this.tenant.id, license_id: renewal.id, lease_owner: renewalLease })
+          .andWhere("lease_until", ">", now)
+          .update({ stripe_session_id: session.id, updated_at: now });
+        if (saved !== 1) {
+          // Only expire the session if another caller did NOT adopt the same
+          // attempt or already save this exact idempotent session ID.
+          const current = await this.db("renewal_checkouts")
+            .where({ tenant_id: this.tenant.id, license_id: renewal.id })
+            .first<{ attempt_id: string; stripe_session_id: string | null }>(
+              "attempt_id",
+              "stripe_session_id",
+            );
+          const adopted =
+            current !== undefined &&
+            (current.stripe_session_id === session.id ||
+              current.attempt_id === renewalClaim!.attemptId);
+          if (
+            current &&
+            current.attempt_id === renewalClaim!.attemptId &&
+            current.stripe_session_id === null
+          ) {
+            await this.db("renewal_checkouts")
+              .where({
+                tenant_id: this.tenant.id,
+                license_id: renewal.id,
+                attempt_id: renewalClaim!.attemptId,
+              })
+              .whereNull("stripe_session_id")
+              .update({ stripe_session_id: session.id, updated_at: now });
+          } else if (!adopted) {
+            await this.stripe.checkout.sessions
+              .expire(session.id, {}, this.options())
+              .catch(() => {});
+          }
+          check(
+            false,
+            409,
+            "renewal_checkout_pending",
+            "Another renewal checkout is already opening for this license. Retry shortly.",
+          );
+        }
+      }
+      return finish(session);
+    } finally {
+      if (renewal) {
+        await this.db("renewal_checkouts")
+          .where({ tenant_id: this.tenant.id, license_id: renewal.id, lease_owner: renewalLease })
+          .update({ lease_owner: null, lease_until: 0 });
+      }
+    }
   }
   private checkoutResponse(
     session: Stripe.Checkout.Session,
@@ -1078,6 +1375,68 @@ export class StripeBilling implements BillingSource {
     const oppositeMode = this.config.stripeLiveMode ? "cs_test_" : "cs_live_";
     for (const session of payments)
       if (!session.startsWith(oppositeMode)) result.push(`one_time:${session}`);
+    const known = new Set(result);
+    const now = Date.now();
+    const pendingRenewals = await this.db("renewal_checkouts")
+      .where({ tenant_id: this.tenant.id })
+      .andWhere("lease_until", "<=", now)
+      .select<{
+        license_id: string;
+        attempt_id: string;
+        stripe_session_id: string | null;
+        updated_at: number;
+      }[]>("license_id", "attempt_id", "stripe_session_id", "updated_at");
+    for (const row of pendingRenewals) {
+      if (!row.stripe_session_id) {
+        if (Number(row.updated_at) <= now - 25 * 3600000) {
+          await this.db("renewal_checkouts")
+            .where({
+              tenant_id: this.tenant.id,
+              license_id: row.license_id,
+              attempt_id: row.attempt_id,
+            })
+            .whereNull("stripe_session_id")
+            .andWhere("lease_until", "<=", now)
+            .delete();
+        }
+        continue;
+      }
+      if (row.stripe_session_id.startsWith(oppositeMode)) continue;
+      let session: Stripe.Checkout.Session;
+      try {
+        session = await this.stripe.checkout.sessions.retrieve(
+          row.stripe_session_id,
+          {},
+          this.options(),
+        );
+      } catch {
+        continue;
+      }
+      const zeroCompleted =
+        session.status === "complete" &&
+        session.payment_status === "no_payment_required" &&
+        (session.amount_total ?? 0) === 0 &&
+        (session.mode === "payment" || !id(session.subscription));
+      if (session.status === "expired" || zeroCompleted) {
+        await this.db("renewal_checkouts")
+          .where({
+            tenant_id: this.tenant.id,
+            license_id: row.license_id,
+            stripe_session_id: row.stripe_session_id,
+          })
+          .andWhere("lease_until", "<=", Date.now())
+          .delete();
+      } else if (session.status === "complete") {
+        const target =
+          session.mode === "payment"
+            ? `one_time:${session.id}`
+            : id(session.subscription);
+        if (target && !known.has(target)) {
+          known.add(target);
+          result.push(target);
+        }
+      }
+    }
     return result.concat(await bundleSessionIds(this));
   }
 }

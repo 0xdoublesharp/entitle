@@ -44,6 +44,7 @@ interface CapturedCheckout {
   planId: string;
   email: string;
   promotionCode: string | undefined;
+  affiliateCode: string | undefined;
   renewLicenseId: string | undefined;
 }
 
@@ -169,6 +170,7 @@ async function createLiveFixture(
               planId: plan.id,
               email,
               promotionCode: checkoutOptions?.promotionCode,
+              affiliateCode: checkoutOptions?.affiliateCode,
               renewLicenseId: checkoutOptions?.renewLicenseId,
             });
             return { url: "https://checkout.stripe.test/cs_e2e_stub" };
@@ -1261,6 +1263,7 @@ test("Scenario C: Affiliates full E2E (local/purchase + checkout forwarding + ap
   assert.equal(checkoutNoPromo.status, 200, checkoutNoPromo.raw);
   assert.equal(f.checkoutCalls.length, 1);
   assert.equal(f.checkoutCalls[0]!.promotionCode, undefined);
+  assert.equal(f.checkoutCalls[0]!.affiliateCode, "DOUBLESHARP20");
 
   //    (b) when allow_promotion_codes = 1, resolves code & forwards linked promotion_code ("BF30")
   await f.db("tenants").where({ id: "primary" }).update({ allow_promotion_codes: 1 });
@@ -1279,6 +1282,7 @@ test("Scenario C: Affiliates full E2E (local/purchase + checkout forwarding + ap
   assert.equal(checkoutOk.status, 200, checkoutOk.raw);
   assert.equal(f.checkoutCalls.length, 2);
   assert.equal(f.checkoutCalls[1]!.promotionCode, "BF30");
+  assert.equal(f.checkoutCalls[1]!.affiliateCode, "DOUBLESHARP20");
   assert.equal(f.checkoutCalls[1]!.planId, planAId);
 
   // Verify wrong-product affiliate code is rejected with 409 and unknown code with 404.

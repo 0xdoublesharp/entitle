@@ -1,6 +1,6 @@
 {
   "name": "@0xdoublesharp/entitle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,7 @@
     "dev": "node --env-file-if-exists=.env src/server.ts",
     "cli": "node --env-file-if-exists=.env src/cli.ts",
     "mcp": "node --env-file-if-exists=.env src/mcp.ts",
-    "test": "node --test --test-concurrency=1 tests/*.test.ts tests/*.test.mjs web/*.test.ts",
+    "test": "node scripts/run-tests.ts tests/*.test.ts tests/*.test.mjs web/*.test.ts",
     "test:web": "pnpm --filter @entitle/web test",
     "typecheck:web": "pnpm --filter @entitle/web typecheck",
     "lint:web": "pnpm --filter @entitle/web lint",
