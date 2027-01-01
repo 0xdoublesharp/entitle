@@ -276,6 +276,22 @@ test("seller license listing filters by entitlement and paginates matching, tena
   assert.equal(canceled.entitled, true);
 });
 
+test("seller license views distinguish a refund from a manual revocation", async (t) => {
+  const { app, headers, db } = await fixture(t);
+  for (const revoked of [0, 1]) {
+    await db("licenses").where({ id: "d-revoked" }).update({ revoked });
+    for (const path of ["overview", "licenses?status=revoked", "licenses/d-revoked"]) {
+      const response = await app.inject({ url: `${base}/${path}`, headers });
+      assert.equal(response.statusCode, 200, response.body);
+      const { licenses, license } = response.json();
+      const row = license ?? licenses.find((l: License) => l.id === "d-revoked");
+      assert.equal(row.revoked, true);
+      assert.equal(row.refund_revoked, 1);
+      assert.equal(row.manual_revoked, !!revoked);
+    }
+  }
+});
+
 test("seller lists, edits and exports count seats using the current product and development policy", async (t) => {
   const { app, db, headers, config } = await fixture(t);
   const url = `${base}/licenses`;
@@ -329,6 +345,35 @@ test("seller lists, edits and exports count seats using the current product and 
     (await db("installations").where({ id: "staging" }).first()).exempt,
     1,
   );
+});
+
+test("a prepaid future plan stays pending across seller filters and buyer downloads", async (t) => {
+  const { app, db, headers, now } = await fixture(t);
+  await db("grants").insert({
+    tenant_id: "primary", id: "future", invoice_id: "in_future", license_id: "a-paid", plan_id: "plan",
+    period_start: now + day / 2, period_end: now + day, paid_at: now,
+  });
+  await db("sessions").insert({
+    tenant_id: "primary", id: hash("buyer-session"), customer_id: "buyer", expires_at: now + day,
+  });
+  const get = (status: string) => app.inject({ url: `${base}/licenses?status=${status}&q=a-paid`, headers });
+  assert.deepEqual((await get("active")).json().licenses, []);
+  assert.equal((await get("pending")).json().licenses[0].entitled, false);
+  const edit = await app.inject({
+    method: "PATCH", url: `${base}/licenses/a-paid`, headers, payload: { internalNote: "Starts tomorrow" },
+  });
+  assert.equal(edit.statusCode, 200, edit.body);
+  assert.partialDeepStrictEqual(edit.json(), { status: "pending", entitled: false, access_ends_at: 0 });
+  const buyer = { cookie: "de-session-primary=buyer-session" };
+  const me = await app.inject({ url: "/api/v1/tenants/primary/me", headers: buyer });
+  assert.equal(me.json().licenses.find((l: License) => l.id === "a-paid").entitled, false);
+  for (const kind of ["releases", "assets"]) {
+    const result = await app.inject({
+      url: `/api/v1/tenants/primary/licenses/a-paid/${kind}/${randomUUID()}/download`, headers: buyer,
+    });
+    assert.equal(result.statusCode, 403, result.body);
+    assert.equal(result.json().error.code, "not_entitled");
+  }
 });
 
 test("license views select overlapping grants in a bounded number of queries", async (t) => {

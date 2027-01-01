@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import semver from "semver";
 import { z } from "zod";
 import { bearer } from "./auth.ts";
+import { recordBusinessEvent } from "./business-events.ts";
 import { lock, type DB, type Release, type Tx } from "./db.ts";
 import { check } from "./errors.ts";
 import type { TenantContextFor } from "./tenant-api.ts";
@@ -175,14 +176,24 @@ export class ReleaseChannelService {
       };
       // The tenant lock serializes these writes. Keep each installation's
       // timestamps increasing even for retries in one tick or after clock skew.
-      const previous = await tx("release_install_reports")
-        .where(scope)
+      const prevQuery = tx("release_install_reports").where({
+        tenant_id: this.tenantId,
+        release_id: release.id,
+      });
+      if (input.installationRowId !== undefined)
+        prevQuery.andWhere({ installation_row_id: input.installationRowId });
+      else
+        prevQuery
+          .andWhere({ installation_id: input.installationId })
+          .whereNull("installation_row_id");
+      const previous = await prevQuery
         .orderBy("reported_at", "desc")
         .first<{ reported_at: number }>("reported_at");
       const now = Date.now();
       await tx("release_install_reports").insert({
         id: reportId,
         ...scope,
+        installation_row_id: input.installationRowId ?? null,
         status: input.status,
         from_version: input.fromVersion ?? null,
         error_code: input.errorCode ?? null,
@@ -296,6 +307,8 @@ export class ReleaseChannelService {
           .where({ tenant_id: this.tenantId })
           .whereIn("id", ids)
           .update({ withdrawn: 1 });
+        for (const id of ids)
+          await recordBusinessEvent(tx, this.tenantId, "release.withdrawn", id, "withdrawn");
       }
       return { withdrawnCount: ids.length };
     });
@@ -313,7 +326,7 @@ export class ReleaseChannelService {
         "release_id",
         "status",
         db.raw(
-          "ROW_NUMBER() OVER (PARTITION BY release_id, installation_id ORDER BY reported_at DESC, id DESC) AS outcome_rank",
+          "ROW_NUMBER() OVER (PARTITION BY release_id, COALESCE(installation_row_id, installation_id) ORDER BY reported_at DESC, id DESC) AS outcome_rank",
         ),
       );
     if (filter.releaseId !== undefined)

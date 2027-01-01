@@ -443,13 +443,13 @@ export async function frameworkRoutes(
       const p = z
         .object({ id: z.string().min(1).max(200), assetId: z.string().uuid() })
         .parse(req.params);
-      const { db, tenant, auth } = context(req);
+      const { db, tenant, auth, licensing } = context(req);
       const { customer } = await auth.customer(req, false);
       const license = await db<License>("licenses")
         .where({ tenant_id: tenant.id, id: p.id, customer_id: customer.id })
         .first();
       check(license, 404, "not_found", "License not found.");
-      return assetDownload(req, reply, license, p.assetId);
+      return assetDownload(req, reply, await licensing.effective(license), p.assetId);
     },
   });
 }

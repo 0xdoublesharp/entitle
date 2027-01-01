@@ -1898,6 +1898,33 @@ test("owner view distinguishes suspended and revoked records and restores a revo
   );
 });
 
+test("seller restore applies only to a manual revocation and explains a remaining refund", async () => {
+  await mount("/seller", () => {
+    getOverview = () => {
+      const data = overview();
+      const refunded = { ...data.licenses[0]!, revoked: true, refund_revoked: 1 };
+      return {
+        ...data,
+        licenses: [
+          { ...refunded, manual_revoked: false },
+          { ...refunded, id: "both", manual_revoked: true },
+        ],
+      };
+    };
+  });
+  await click("Licenses");
+  const rows = [...dom.document.querySelectorAll(".license-access")];
+  assert.equal(rows.length, 2);
+  const refundOnly = rows.find(row => row.textContent === "Refunded");
+  assert.ok(refundOnly);
+  assert.doesNotMatch(refundOnly.closest("tr")!.textContent!, /Restore license/);
+  assert.ok(rows.some(row => row.textContent === "Refunded and revoked"));
+  await click("Restore license");
+  assert.match(text(), /refund still blocks downloads and updates/);
+  await click("Confirm restore license");
+  assert.deepEqual(calls.find(c => c.path.endsWith("/licenses/both/revoke"))?.body, { revoked: false });
+});
+
 test("empty email fragments stay unusable and unmount removes the seller watcher", async () => {
   await mount("/seller#seller-login=", () => {
     signed = false;

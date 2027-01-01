@@ -6,9 +6,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import Stripe from "stripe";
 import { stripeApiVersion } from "../src/worker-continuation.ts";
 import { createDb, migrate, reset, type Plan } from "../src/db.ts";
-import { StripeBilling } from "../src/stripe.ts";
+import { StripeBilling, merchantBillingStatus } from "../src/stripe.ts";
 import { Billing } from "../src/billing.ts";
 import { Licenses } from "../src/licensing.ts";
+import { tenantAnalytics } from "../src/metrics.ts";
+import { Operations } from "../src/operations.ts";
+import { Affiliates } from "../src/affiliates.ts";
 import { loadConfig } from "../src/config.ts";
 const root = await mkdtemp("/Volumes/Scratch/entitle/tmp/stripe-");
 const db = createDb(`sqlite:${root}/db`);
@@ -19,6 +22,10 @@ const requests: {
   account: string | undefined;
 }[] = [];
 let regional = false;
+let affiliateCode: string | undefined;
+let cancelAtPeriodEnd = false;
+let cancelAt: number | null = null;
+let itemPeriodEnd: number | undefined;
 let refund = 0,
   disputeStatus = "won",
   invoicePaid = true,
@@ -61,13 +68,64 @@ const server = createServer(async (req, res) => {
       unit_amount: 1000,
       recurring: { interval: "year", interval_count: 1 },
     };
+  else if (url.pathname === "/v1/prices/price_life")
+    data = {
+      id: "price_life",
+      active: true,
+      type: "one_time",
+      currency: "usd",
+      unit_amount: 10000,
+    };
   else if (url.pathname === "/v1/customers" && req.method === "POST") {
     customerCreates++;
     data = { id: `cus_created_${customerCreates}`, email: "new@example.test" };
   } else if (url.pathname === "/v1/checkout/sessions")
     data = { id: "cs_1", url: "https://checkout.stripe.com/c/pay/local" };
+  else if (url.pathname === "/v1/checkout/sessions/cs_1")
+    data = {
+      id: "cs_1",
+      mode: "payment",
+      status: "complete",
+      payment_status: "paid",
+      livemode: false,
+      customer: "cus_1",
+      payment_intent: "pi_1",
+      amount_total: 10000,
+      currency: "usd",
+      metadata: affiliateCode ? { affiliate_code: affiliateCode } : {},
+      line_items: list([{ quantity: 1, price: { id: "price_life", unit_amount: 10000 } }]),
+    };
+  else if (url.pathname === "/v1/charges")
+    data = list([{
+      id: "ch_life",
+      customer: "cus_1",
+      paid: true,
+      payment_intent: "pi_1",
+      currency: "usd",
+      amount: 10000,
+      amount_captured: 10000,
+      amount_refunded: refund,
+      refunded: refund === 10000,
+      disputed: disputeStatus !== "won",
+      billing_details: { address: { country: "US" } },
+      payment_method_details: { card: { country: "US" } },
+      created: 101,
+    }]);
   else if (url.pathname === "/v1/subscriptions/sub_1")
-    data = { id: "sub_1", customer: "cus_1", status: "active", ...(regional ? { metadata: { regional_country: "IN" } } : {}) };
+    data = {
+      id: "sub_1",
+      customer: "cus_1",
+      status: "active",
+      cancel_at_period_end: cancelAtPeriodEnd,
+      ...(cancelAt !== null ? { cancel_at: cancelAt } : {}),
+      ...(itemPeriodEnd !== undefined
+        ? { items: { data: [{ current_period_end: itemPeriodEnd }] } }
+        : {}),
+      ...(regional || affiliateCode ? { metadata: {
+        ...(regional ? { regional_country: "IN" } : {}),
+        ...(affiliateCode ? { affiliate_code: affiliateCode } : {}),
+      } } : {}),
+    };
   else if (url.pathname === "/v1/customers/cus_1")
     data = { id: "cus_1", email: "owner@example.test" };
   else if (url.pathname === "/v1/invoices") data = list([
@@ -211,6 +269,10 @@ beforeEach(async () => {
   await reset(db);
   requests.length = 0;
   regional = false;
+  affiliateCode = undefined;
+  cancelAtPeriodEnd = false;
+  cancelAt = null;
+  itemPeriodEnd = undefined;
   refund = 0;
   invoicePaid = true;
   disputeStatus = "won";
@@ -235,7 +297,9 @@ test("Stripe SDK canonical adapter uses paid positive lines and resolves partial
   s = await adapter.snapshot("sub_1");
   assert.equal(s.fullyRefunded, true);
   disputeStatus = "needs_response";
-  assert.equal((await adapter.snapshot("sub_1")).suspended, true);
+  const disputed = await adapter.snapshot("sub_1");
+  assert.equal(disputed.suspended, true);
+  assert.equal(disputed.invoices?.[0]?.disputed, true);
   disputeStatus = "lost";
   assert.equal((await adapter.snapshot("sub_1")).suspended, true);
   disputeStatus = "won";
@@ -244,6 +308,79 @@ test("Stripe SDK canonical adapter uses paid positive lines and resolves partial
   assert.equal((await adapter.snapshot("sub_1")).grants.length, 0);
   assert.ok(requests.every((r) => r.version === "2026-09-30.endive"));
 });
+for (const worker of [false, true]) test(`scheduled cancellation retains access without projecting another payment in ${worker ? "worker" : "direct"} reconciliation`, async () => {
+  const now = Date.now();
+  downgradeAt = Math.floor(now / 1000) - 20;
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert({ ...plan, stripe_price_id: "price_old", currency: "usd", unit_amount: 1000, billing_interval: "month" });
+  const licensing = new Licenses(db, config.secret, [], primaryTenant);
+  const operations = new Operations(db, "primary");
+  const billing = new Billing(db, licensing, adapter);
+  cancelAtPeriodEnd = true;
+  if (worker) {
+    await billing.enqueueReconcile(["sub_1"]);
+    await billing.run(async () => null, { maxRequests: 20 });
+    assert.equal((await db("work").first()).state, "sent");
+  } else await billing.reconcile("sub_1");
+  const license = await db("licenses").first();
+  assert.equal(licensing.entitled(license), true);
+  const summary = await tenantAnalytics(db, primaryTenant, now);
+  assert.equal(summary.retention.canceledPendingExpiry, 1);
+  assert.equal(summary.retention.activeSubscriptions, 0);
+  assert.deepEqual(summary.recurringByCurrency, []);
+  await operations.scanNotifications(now);
+  assert.equal((await operations.notifications(license.customer_id, now))[0]?.kind, "canceled_no_autorenew");
+  assert.ok(!await db("business_events").where({ type: "license.canceled" }).first());
+  cancelAtPeriodEnd = false;
+  await billing.reconcile("sub_1");
+  assert.equal((await tenantAnalytics(db, primaryTenant, now)).retention.activeSubscriptions, 1);
+  assert.deepEqual(await operations.notifications(license.customer_id, now), []);
+});
+
+for (const worker of [false, true]) test(`flexible-billing cancel_at marks canceling only when within current period in ${worker ? "worker" : "direct"} reconciliation`, async () => {
+  const now = Date.now();
+  downgradeAt = Math.floor(now / 1000) - 20;
+  itemPeriodEnd = downgradeAt + 200;
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert({ ...plan, stripe_price_id: "price_old", currency: "usd", unit_amount: 1000, billing_interval: "month" });
+  const licensing = new Licenses(db, config.secret, [], primaryTenant);
+  const operations = new Operations(db, "primary");
+  const billing = new Billing(db, licensing, adapter);
+  const reconcile = async () => {
+    if (worker) {
+      await billing.enqueueReconcile(["sub_1"]);
+      await billing.run(async () => null, { maxRequests: 20 });
+      assert.equal((await db("work").first()).state, "sent");
+    } else await billing.reconcile("sub_1");
+  };
+  cancelAt = itemPeriodEnd;
+  await reconcile();
+  let license = await db("licenses").first();
+  assert.equal(license.billing_status, "canceling");
+  assert.equal(licensing.entitled(license), true);
+  assert.deepEqual((await tenantAnalytics(db, primaryTenant, now)).recurringByCurrency, []);
+  await operations.scanNotifications(now);
+  assert.equal((await operations.notifications(license.customer_id, now))[0]?.kind, "canceled_no_autorenew");
+
+  // Scheduled cancellation after a later renewal keeps the subscription active.
+  cancelAt = itemPeriodEnd + 86400;
+  await reconcile();
+  license = await db("licenses").first();
+  assert.equal(license.billing_status, "active");
+  assert.equal((await tenantAnalytics(db, primaryTenant, now)).retention.activeSubscriptions, 1);
+
+  // Clearing cancel_at returns to active too.
+  cancelAt = itemPeriodEnd;
+  await reconcile();
+  assert.equal((await db("licenses").first()).billing_status, "canceling");
+  cancelAt = null;
+  await reconcile();
+  assert.equal((await db("licenses").first()).billing_status, "active");
+  assert.equal((await tenantAnalytics(db, primaryTenant, now)).retention.activeSubscriptions, 1);
+  assert.equal(merchantBillingStatus({ status: "active", cancel_at_period_end: false, cancel_at: itemPeriodEnd }), "active");
+  assert.equal(merchantBillingStatus({ status: "active", cancel_at_period_end: false, cancel_at: itemPeriodEnd, items: { data: [{}] } }), "active");
+});
+
 for (const worker of [false, true]) test(`a paid downgrade preserves coverage in ${worker ? "worker" : "direct"} reconciliation`, async () => {
   const start = Math.floor(Date.now() / 1000) - 20;
   await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
@@ -288,6 +425,8 @@ test("refund and dispute events resolve legacy direct charges without payment in
     );
 });
 test("existing customer checkout requires authenticated ownership and never selects attacker prices", async () => {
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert(plan);
   await db("customers").insert({
     tenant_id: "primary",
     id: "known",
@@ -307,6 +446,8 @@ test("existing customer checkout requires authenticated ownership and never sele
   assert.equal(posted.get("line_items[0][price]"), "price_one");
 });
 test("concurrent first checkout creates one billing customer before payment and zero licenses", async () => {
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert(plan);
   const result = await Promise.allSettled([
     adapter.checkout(plan, "new@example.test"),
     adapter.checkout(plan, "new@example.test"),
@@ -315,6 +456,25 @@ test("concurrent first checkout creates one billing customer before payment and 
   assert.equal(customerCreates, 1);
   assert.equal((await db("customers")).length, 1);
   assert.equal((await db("licenses")).length, 0);
+});
+
+test("worker associates disputes with the paid invoice on a replaced subscription", async () => {
+  downgradeAt = Math.floor(Date.now() / 1000) - 60;
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert({ ...plan, stripe_price_id: "price_old" });
+  const billing = new Billing(db, new Licenses(db, config.secret, [], primaryTenant), adapter);
+  await billing.reconcile("sub_1");
+  await db("licenses").update({ subscription_id: "sub_replacement" });
+  disputeStatus = "lost";
+  await billing.enqueueReconcile(["sub_1"]);
+  await billing.run(async () => null, { maxRequests: 20 });
+  assert.equal((await db("work").first()).state, "sent");
+  const grant = await db("grants").where({ id: "il_1" }).first();
+  assert.equal(Number(grant.period_end), Number(grant.period_start));
+  assert.equal((await db("licenses").first()).suspended, 0);
+  disputeStatus = "won";
+  await billing.reconcile("sub_1");
+  assert.equal(Number((await db("licenses").first()).paid_through), (downgradeAt + 200) * 1000);
 });
 
 test("regional mismatch flags survive direct and worker reconciliation without withholding paid rights", async () => {
@@ -330,4 +490,74 @@ test("regional mismatch flags survive direct and worker reconciliation without w
   const metrics = await db("invoice_metrics").first();
   assert.equal(metrics.regional_review, 1);
   assert.equal(metrics.regional_country, "IN");
+});
+
+for (const worker of [false, true]) test(`Stripe checkout preserves affiliate codes and reconciles commissions and refund clawbacks in ${worker ? "worker" : "direct"} mode`, async () => {
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert(plan);
+  const affiliates = new Affiliates(db, "primary");
+  const partner = await affiliates.createAffiliate({
+    name: "Partner", email: "partner@example.test", commissionType: "percent", commissionValue: 2000,
+  });
+  await affiliates.createCode({ affiliateId: partner.id, code: "PARTNER20", productId: "prod" });
+  await adapter.checkout(plan, "new@example.test", undefined, "hosted", {}, { affiliateCode: "partner20" });
+  const posted = new URLSearchParams(requests.find((r) => r.path === "/v1/checkout/sessions")!.body);
+  assert.equal(posted.get("subscription_data[metadata][affiliate_code]"), "PARTNER20");
+  affiliateCode = "PARTNER20";
+  const billing = new Billing(db, new Licenses(db, config.secret, [], primaryTenant), adapter);
+  const run = async () => {
+    if (worker) {
+      await billing.enqueueReconcile(["sub_1"]);
+      await billing.run(async () => null, { maxRequests: 20 });
+      assert.equal((await db("work").first()).state, "sent");
+    } else await billing.reconcile("sub_1");
+  };
+  await run();
+  let [commission] = await affiliates.listCommissions();
+  const license = await db("licenses").first();
+  assert.ok(commission);
+  assert.equal(commission.order_reference, "in_1");
+  assert.equal(commission.gross_minor, 10000);
+  assert.equal(commission.commission_minor, 2000);
+  assert.equal(commission.status, "pending");
+  assert.equal(commission.license_id, license.id);
+  assert.equal(commission.customer_id, license.customer_id);
+  refund = 2500;
+  await run();
+  [commission] = await affiliates.listCommissions();
+  assert.equal(commission!.commission_minor, 1500);
+  assert.equal(commission!.status, "pending");
+  refund = 10000;
+  await run();
+  [commission] = await affiliates.listCommissions();
+  assert.equal(commission!.status, "reversed");
+  assert.ok(Number(commission!.reversed_at) > 0);
+});
+
+test("one-time checkout preserves affiliate codes and reverses commissions on dispute", async () => {
+  const lifetimePlan: Plan = {
+    ...plan, id: "life", name: "Lifetime", stripe_price_id: "price_life",
+  };
+  await db("products").insert({ tenant_id: "primary", id: "prod", slug: "fixture", name: "Fixture" });
+  await db("plans").insert(lifetimePlan);
+  const affiliates = new Affiliates(db, "primary");
+  const partner = await affiliates.createAffiliate({
+    name: "Partner", email: "partner@example.test", commissionType: "percent", commissionValue: 2500,
+  });
+  await affiliates.createCode({ affiliateId: partner.id, code: "LIFE25", productId: "prod" });
+  await adapter.checkout(lifetimePlan, "new@example.test", undefined, "hosted", {}, { affiliateCode: "life25" });
+  const posted = new URLSearchParams(requests.find((r) => r.path === "/v1/checkout/sessions")!.body);
+  assert.equal(posted.get("metadata[affiliate_code]"), "LIFE25");
+  assert.equal(posted.get("payment_intent_data[metadata][affiliate_code]"), "LIFE25");
+  affiliateCode = "LIFE25";
+  const billing = new Billing(db, new Licenses(db, config.secret, [], primaryTenant), adapter);
+  await billing.reconcile("one_time:cs_1");
+  let [commission] = await affiliates.listCommissions();
+  assert.ok(commission);
+  assert.equal(commission.order_reference, "pi_1");
+  assert.equal(commission.commission_minor, 2500);
+  disputeStatus = "needs_response";
+  await billing.reconcile("one_time:cs_1");
+  [commission] = await affiliates.listCommissions();
+  assert.equal(commission!.status, "reversed");
 });

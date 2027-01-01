@@ -11,6 +11,7 @@ import { PublisherSandboxes } from "../src/sandboxes.ts";
 import { buildApp } from "../src/app.ts";
 import { InMemoryArtifactStore } from "../src/storage.ts";
 import { StripeBilling } from "../src/stripe.ts";
+import { hash, csrf } from "../src/crypto.ts";
 import Stripe from "stripe";
 
 async function fixture(t: TestContext, sandbox = false) {
@@ -301,6 +302,81 @@ test("suspended sandbox parents deny tenant requests while signed events and int
     stored = await f.db("billing_events").where({ id: "evt_sandbox" }).first();
     assert.ok(stored.processed_at);
     assert.equal((await f.db("licenses")).length, 1);
+  } finally {
+    await app.close();
+  }
+});
+
+test("buyers with a Stripe customer retain billing self-service during held first issuance", async (t) => {
+  const f = await fixture(t, false);
+  const config = loadConfig({
+    DEPLOYMENT_MODE: "hosted",
+    APP_SECRET: "42".repeat(32),
+    OPERATOR_TOKEN: "capacity-operator-fixture".repeat(2),
+    DATA_DIR: f.root,
+    STRIPE_SECRET_KEY: "sk_test_capacity_fixture",
+    STRIPE_CONNECT_CLIENT_ID: "ca_test",
+    PLATFORM_STRIPE_PRICE_ID: "price_platform",
+    STRIPE_CONNECT_WEBHOOK_SECRET: "whsec_connect",
+    STRIPE_WEBHOOK_SECRET: "whsec_platform",
+  });
+  await f.db("tenants").where({ id: "primary" }).update({
+    stripe_account_id: "acct_primary",
+    stripe_status: "connected",
+  });
+  await f.db("customers").insert([
+    { tenant_id: "primary", id: "cust_paid", email: "paid-held@example.test", stripe_id: "cus_held" },
+    { tenant_id: "primary", id: "cust_unmapped", email: "unmapped@example.test", stripe_id: null },
+  ]);
+  const paidToken = "tok-paid-held",
+    unmappedToken = "tok-unmapped";
+  await f.db("sessions").insert([
+    { tenant_id: "primary", id: hash(paidToken), customer_id: "cust_paid", expires_at: Date.now() + 600000 },
+    { tenant_id: "primary", id: hash(unmappedToken), customer_id: "cust_unmapped", expires_at: Date.now() + 600000 },
+  ]);
+  const app = await buildApp(
+    config,
+    f.db,
+    { send: async () => {} },
+    {
+      store: new InMemoryArtifactStore(),
+      stripeFactory: (tenant) => {
+        const stripe = new StripeBilling(f.db, config, tenant);
+        stripe.portal = async (customerId) => ({ url: `https://billing.stripe.test/${customerId}` });
+        return stripe;
+      },
+    },
+  );
+  try {
+    await app.ready();
+    const paidMe = await app.inject({
+      url: "/api/v1/tenants/primary/me",
+      headers: { cookie: `de-session-primary=${paidToken}` },
+    });
+    assert.equal(paidMe.statusCode, 200, paidMe.body);
+    assert.equal(paidMe.json().licenses.length, 0);
+    assert.equal(paidMe.json().billingAvailable, true);
+
+    const portal = await app.inject({
+      method: "POST",
+      url: "/api/v1/tenants/primary/portal",
+      payload: {},
+      headers: {
+        cookie: `de-session-primary=${paidToken}`,
+        origin: config.origin,
+        "x-csrf-token": csrf(paidToken, config.secret),
+      },
+    });
+    assert.equal(portal.statusCode, 200, portal.body);
+    assert.equal(portal.json().url, "https://billing.stripe.test/cus_held");
+
+    const unmappedMe = await app.inject({
+      url: "/api/v1/tenants/primary/me",
+      headers: { cookie: `de-session-primary=${unmappedToken}` },
+    });
+    assert.equal(unmappedMe.statusCode, 200, unmappedMe.body);
+    assert.equal(unmappedMe.json().licenses.length, 0);
+    assert.equal(unmappedMe.json().billingAvailable, false);
   } finally {
     await app.close();
   }

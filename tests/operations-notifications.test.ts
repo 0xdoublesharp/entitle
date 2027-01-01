@@ -2,6 +2,44 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { operationsFixture, seedOperationLicense } from "./operations-fixtures.test.ts";
 import { Operations } from "../src/operations.ts";
+import { Outbox } from "../src/email.ts";
+
+test("a cancellation replaces an earlier expiry warning for the same end date", async () => operationsFixture(async (db, tenant) => {
+  const now = Date.now(), a = await seedOperationLicense(db, tenant, now);
+  const service = new Operations(db, tenant.id);
+  await db("sessions").insert({ tenant_id: tenant.id, id: "proof", customer_id: a.customer, expires_at: now + 60000 });
+  await service.scanNotifications(now);
+  await db("licenses").where({ id: a.license }).update({ billing_status: "canceled" });
+  await service.scanNotifications(now);
+  assert.deepEqual((await service.notifications(a.customer, now)).map(row => row.kind), ["canceled_no_autorenew"]);
+  assert.equal(await service.enqueueLifecycleEmails("42".repeat(32), now), 1);
+}));
+
+test("deferred lifecycle mail rechecks license, recipient and notification settings before delivery", async () => operationsFixture(async (db, tenant) => {
+  const now = Date.now(), a = await seedOperationLicense(db, tenant, now);
+  const service = new Operations(db, tenant.id), secret = "42".repeat(32);
+  await db("sessions").insert({ tenant_id: tenant.id, id: "proof", customer_id: a.customer, expires_at: now + 60000 });
+  const sent: string[] = [];
+  const outbox = new Outbox(db, secret, { send: async message => { sent.push(message.to); } }, tenant);
+  const license = () => db("licenses").where({ tenant_id: tenant.id, id: a.license });
+  for (const [i, change] of [
+    () => license().update({ paid_through: now + 90 * 86400000 }),
+    () => license().update({ revoked: 1 }),
+    () => db("customers").where({ id: a.customer }).update({ email: "changed@example.test" }),
+    () => service.configure({ notificationsEnabled: false }),
+  ].entries()) {
+    await license().update({ revoked: 0, paid_through: now + (i + 1) * 86400000 });
+    await service.scanNotifications(now);
+    assert.equal(await service.enqueueLifecycleEmails(secret, now), 1);
+    await change();
+    await outbox.run();
+    assert.deepEqual(sent, []);
+  }
+  const jobs = await db("emails").where({ tenant_id: tenant.id, kind: "lifecycle" });
+  assert.equal(jobs.length, 4);
+  assert.ok(jobs.every(job => job.state === "canceled" && !job.payload && !job.lease_owner));
+  assert.ok(!await db("locks").where("id", "like", `${tenant.id}:email-budget:%`).first());
+}));
 
 test("lifecycle notices dedupe concurrently, page by tenant, and exclude changed or dismissed rights",async()=>operationsFixture(async(db,tenant,other)=>{
   const now=1800000000000,a=await seedOperationLicense(db,tenant,now),b=await seedOperationLicense(db,other,now);

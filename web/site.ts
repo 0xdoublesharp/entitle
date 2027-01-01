@@ -20,7 +20,7 @@ import {
 } from "./frameworks.ts";
 import type { Framework, FrameworkProduct, ReleaseAsset } from "./api.ts";
 import { type Tenant, workspaceArchived } from "../packages/shared/tenant.ts";
-import { licenseBillingLabel, matchesLicenseSearch } from "../packages/shared/license-search.ts";
+import { licenseBillingLabel, matchesLicenseSearch, nonRenewingStatuses } from "../packages/shared/license-search.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 import { site } from "../packages/shared/site.ts";
 import { saveBlob, SellerFeaturePanel, verifiedRequest } from "./features.ts";
@@ -97,6 +97,8 @@ interface Overview {
     internal_note?: string | null;
     billing_status: string;
     revoked: boolean;
+    manual_revoked?: boolean;
+    refund_revoked?: number;
     suspended: boolean;
   }[];
   releases: {
@@ -259,7 +261,7 @@ const matchesLicenseStatus = (
       );
     }
     case "canceled":
-      return license.billing_status === "canceled";
+      return nonRenewingStatuses.includes(license.billing_status);
     case "lifetime":
       return license.billing_status === "lifetime";
     default:
@@ -3714,7 +3716,9 @@ export function mountSellerApp(
                                       `license-access-${access(license).toLowerCase()}`,
                                     ],
                                   },
-                                  access(license),
+                                  license.refund_revoked
+                                    ? license.manual_revoked ? "Refunded and revoked" : "Refunded"
+                                    : access(license),
                                 ),
                               ),
                               h(
@@ -3754,7 +3758,7 @@ export function mountSellerApp(
                                       },
                                       "Installations",
                                     ),
-                                    btn(
+                                    (!license.refund_revoked || license.manual_revoked) && btn(
                                       license.revoked
                                         ? "Restore license"
                                         : "Revoke license",
@@ -3771,7 +3775,9 @@ export function mountSellerApp(
                                             );
                                           },
                                           license.revoked
-                                            ? "The customer regains downloads and updates for this license."
+                                            ? license.refund_revoked
+                                              ? "This clears your manual revocation. The refund still blocks downloads and updates."
+                                              : "The customer regains downloads and updates if this license is still eligible."
                                             : "The customer loses downloads and updates immediately. Installed software stays available.",
                                         ),
                                       busy.value,

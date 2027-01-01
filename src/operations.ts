@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { DB, Tx } from "./db.ts";
+import type { DB } from "./db.ts";
 import { lock } from "./db.ts";
 import { hash } from "./crypto.ts";
 import { AppError, check } from "./errors.ts";
@@ -9,17 +9,10 @@ import { lifecycleEmail } from "./transactional-email.ts";
 import { recordBusinessEvent } from "./business-events.ts";
 import { entitlementEnd } from "./licensing.ts";
 
-const currentNotificationEnd = "n.paid_through = CASE WHEN l.provenance = 'complimentary' THEN COALESCE(l.expires_at, 0) ELSE l.paid_through END";
-const settingsSchema = z.object({
-  failureThreshold: z.number().int().min(1).max(1000000),
-  pendingAgeMs: z.number().int().min(1000).max(30 * 86400000),
-  storageRatio: z.number().min(0.01).max(1),
-  bandwidthBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-  cooldownMs: z.number().int().min(1000).max(30 * 86400000),
-  notificationsEnabled: z.boolean(), warningDays: z.number().int().min(1).max(90),
-}).strict();
-export type OperationSettings = z.infer<typeof settingsSchema>;
-const defaults: OperationSettings = {failureThreshold: 1, pendingAgeMs: 3600000, storageRatio: 0.9, bandwidthBytes: 0, cooldownMs: 3600000, notificationsEnabled: true, warningDays: 7};
+import { nonRenewingStatuses } from "../packages/shared/license-search.ts";
+import { currentNotices, readSettings, settingsSchema, trafficWindow, verifiedNotices, type OperationSettings } from "./operation-queries.ts";
+export type { OperationSettings } from "./operation-queries.ts";
+
 export interface OperationAlert { id: string; kind: string; occurredAt: number; }
 interface QueueHealth { failed: number; pending: number; completed: number; canceled: number; total: number; oldestAgeMs: number; }
 
@@ -27,16 +20,12 @@ export class Operations {
   readonly db: DB;
   readonly tenantId: string;
   constructor(db: DB, tenantId: string) { this.db=db; this.tenantId=tenantId; }
-  private async readSettings(db: Tx) {
-    const row = await db("operation_settings").where({tenant_id: this.tenantId}).first();
-    return row ? settingsSchema.parse(JSON.parse(row.settings)) : {...defaults};
-  }
-  async settings(): Promise<OperationSettings> { return this.readSettings(this.db); }
+  async settings(): Promise<OperationSettings> { return readSettings(this.db, this.tenantId); }
   async configure(input: unknown) {
     const patch = settingsSchema.partial().parse(input);
     return this.db.transaction(async tx => {
       await lock(tx, "work", this.tenantId);
-      const settings = {...await this.readSettings(tx), ...patch};
+      const settings = {...await readSettings(tx, this.tenantId), ...patch};
       await tx("operation_settings").insert({tenant_id:this.tenantId, settings:JSON.stringify(settings)})
         .onConflict("tenant_id").merge({settings:JSON.stringify(settings)});
       return settings;
@@ -60,7 +49,7 @@ export class Operations {
     const releases = await this.db("releases").where({tenant_id:this.tenantId}).sum("size as bytes").first();
     const reservations = await this.db("upload_reservations").where({tenant_id:this.tenantId}).andWhere("expires_at",">",now).sum("bytes as bytes").first();
     const bandwidth = await this.db("download_metrics").where({tenant_id:this.tenantId})
-      .andWhere("day",">=",new Date(now-30*86400000).toISOString().slice(0,10))
+      .whereBetween("day", trafficWindow(now))
       .sum({served:"served_bytes",read:"storage_read_bytes",reads:"storage_reads"}).first();
     return {queues,storage:{usedBytes:Number(releases!.bytes ?? 0),reservedBytes:Number(reservations!.bytes ?? 0),limitBytes:Number(tenant.max_storage_bytes)},
       bandwidth:{servedBytes:Number(bandwidth!.served ?? 0),storageReadBytes:Number(bandwidth!.read ?? 0),storageReads:Number(bandwidth!.reads ?? 0)},
@@ -162,7 +151,7 @@ export class Operations {
         if(end<=now) {
           kind="expired";
           await recordBusinessEvent(tx, this.tenantId, "license.expired", license.id, `expired:${end}`, now);
-        } else if(license.billing_status==="canceled") kind="canceled_no_autorenew";
+        } else if(nonRenewingStatuses.includes(license.billing_status)) kind="canceled_no_autorenew";
         else if(end<=now+settings.warningDays*86400000) kind="expiry_approaching";
         else continue;
         const id=hash(JSON.stringify([this.tenantId,license.id,kind,end]));
@@ -175,13 +164,11 @@ export class Operations {
   async notifications(customerId: string, now = Date.now()) {
     const settings = await this.settings();
     if(!settings.notificationsEnabled) return [];
-    const rows = await this.db("operation_notifications as n")
-      .join("customers as c",function(){this.on("c.tenant_id","=","n.tenant_id").andOn("c.id","=","n.customer_id");})
-      .join("licenses as l",function(){this.on("l.tenant_id","=","n.tenant_id").andOn("l.id","=","n.license_id");})
-      .where({"n.tenant_id":this.tenantId,"n.customer_id":customerId,"n.dismissed":0,"l.revoked":0,"l.refund_revoked":0,"l.suspended":0})
-      .whereNot("l.billing_status","lifetime").whereRaw(currentNotificationEnd).select("n.id","n.kind","n.license_id","n.paid_through","n.created_at","l.billing_status")
-      .orderBy("n.created_at","desc").orderBy("n.id").limit(100);
-    return rows.filter(row => row.kind==="expired" ? Number(row.paid_through)<=now : row.kind==="canceled_no_autorenew" ? row.billing_status==="canceled" && Number(row.paid_through)>now : Number(row.paid_through)>now && Number(row.paid_through)<=now+settings.warningDays*86400000)
+    const rows = await currentNotices(this.db, this.tenantId, now, settings.warningDays)
+      .where("n.customer_id", customerId)
+      .select("n.id", "n.kind", "n.license_id", "n.paid_through", "n.created_at")
+      .orderBy("n.created_at", "desc").orderBy("n.id").limit(100);
+    return rows
       .map(row=>({id:row.id as string,kind:row.kind as string,licenseId:row.license_id as string,paidThrough:Number(row.paid_through),createdAt:Number(row.created_at)}));
   }
   async enqueueLifecycleEmails(secret: string, now = Date.now(), limit = 100) {
@@ -195,24 +182,13 @@ export class Operations {
       await tx("emails").where({tenant_id:this.tenantId,kind:"lifecycle"}).whereIn("state",["pending","running"])
         .andWhere(function(){this.where("created_at","<=",now-72*3600000).orWhereIn("customer_id",tx("customers").where({tenant_id:thisTenant}).andWhere("email","like","%.invalid").select("id"));})
         .update({state:"canceled",payload:"",lease_until:0,lease_owner:null});
-      const settings=await this.readSettings(tx);
+      const settings=await readSettings(tx, this.tenantId);
       if(!settings.notificationsEnabled) return 0;
-      const rows=await tx("operation_notifications as n")
-        .join("customers as c",function(){this.on("c.tenant_id","=","n.tenant_id").andOn("c.id","=","n.customer_id");})
-        .join("licenses as l",function(){this.on("l.tenant_id","=","n.tenant_id").andOn("l.id","=","n.license_id");})
+      const rows = await verifiedNotices(tx, this.tenantId, now, settings.warningDays)
         .join("products as p",function(){this.on("p.tenant_id","=","l.tenant_id").andOn("p.id","=","l.product_id");})
         .join("tenants as t","t.id","l.tenant_id")
-        .where({"n.tenant_id":this.tenantId,"n.dismissed":0,"l.revoked":0,"l.refund_revoked":0,"l.suspended":0})
-        .whereNot("l.billing_status","lifetime").whereRaw(currentNotificationEnd).whereNot("c.email","like","%.invalid")
-        .where(function(){
-          this.whereExists(tx("login_tokens as proof").select("proof.id").whereRaw("?? = ??",["proof.tenant_id","n.tenant_id"]).whereRaw("?? = ??",["proof.customer_id","n.customer_id"]).andWhere("proof.used",1))
-            .orWhereExists(tx("sessions as proof").select("proof.id").whereRaw("?? = ??",["proof.tenant_id","n.tenant_id"]).whereRaw("?? = ??",["proof.customer_id","n.customer_id"]).andWhere("proof.expires_at",">",now));
-        }).whereNotExists(tx("emails as sent").select("sent.id").whereRaw("?? = ??",["sent.tenant_id","n.tenant_id"]).whereRaw("?? = ??",["sent.id","n.id"]))
-        .andWhere(function(){
-          this.where(function(){this.where("n.kind","expired").andWhere("n.paid_through","<=",now);})
-            .orWhere(function(){this.where("n.kind","canceled_no_autorenew").andWhere("l.billing_status","canceled").andWhere("n.paid_through",">",now);})
-            .orWhere(function(){this.where("n.kind","expiry_approaching").andWhere("n.paid_through",">",now).andWhere("n.paid_through","<=",now+settings.warningDays*86400000);});
-        }).select("n.id","n.customer_id","n.license_id","n.kind","n.paid_through","c.email","p.name as product_name","t.name as publisher_name").orderBy("n.created_at").orderBy("n.id").limit(limit);
+        .whereNotExists(tx("emails as sent").select("sent.id").whereRaw("?? = ??", ["sent.tenant_id", "n.tenant_id"]).whereRaw("?? = ??", ["sent.id", "n.id"]))
+        .select("n.id","n.customer_id","n.license_id","n.kind","n.paid_through","c.email","p.name as product_name","t.name as publisher_name").orderBy("n.created_at").orderBy("n.id").limit(limit);
       for(const row of rows) {
         await enqueueEmail(tx,secret,row.id,row.customer_id,row.license_id,"lifecycle",lifecycleEmail(row.email,row.kind,new Date(Number(row.paid_through)).toISOString(),{publisher:row.publisher_name,product:row.product_name}),this.tenantId);
       }

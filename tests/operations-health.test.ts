@@ -60,6 +60,33 @@ test("actual response bytes and storage reads count independently and isolate te
   await assert.rejects(recordStorageRead(db, other.id, a.release, 10, now));
 }));
 
+test("traffic limits and seller reports count exactly 30 UTC dates through today", async () => operationsFixture(async (db, tenant) => {
+  const now = Date.UTC(2026, 0, 3, 12);
+  const { release } = await seedOperationLicense(db, tenant, now);
+  const operations = new Operations(db, tenant.id);
+  await operations.configure({ bandwidthBytes: 100 });
+  for (const [offset, bytes] of [[-30, 100], [-29, 30], [0, 20], [1, 300]] as const) {
+    const instant = now + offset * 86400000;
+    await recordDownload(db, tenant.id, release, instant, bytes);
+    await recordStorageRead(db, tenant.id, release, bytes, instant);
+  }
+  const { downloads } = await tenantMetrics(db, tenant, now);
+  assert.equal(downloads.last30Days, 2);
+  assert.equal(downloads.last30DaysServedBytes, 50);
+  assert.equal(downloads.successfulResponses, 4);
+  assert.deepEqual((await operations.summary(now)).bandwidth, { servedBytes: 50, storageReadBytes: 50, storageReads: 2 });
+  assert.ok(!(await operations.alerts(now)).some(({ kind }) => kind === "bandwidth"));
+}));
+
+test("seller storage excludes expired upload reservations even before cleanup", async () => operationsFixture(async (db, tenant) => {
+  const now = Date.now();
+  await db("upload_reservations").insert([-1, 0, 1].map(offset => ({
+    tenant_id: tenant.id, id: String(offset), bytes: 17, expires_at: now + offset,
+  })));
+  assert.equal((await tenantMetrics(db, tenant, now)).storage.reservedBytes, 17);
+  assert.equal((await new Operations(db, tenant.id).summary(now)).storage.reservedBytes, 17);
+}));
+
 test("health aggregates queues and persists alert cooldowns without changing paid rights", async () => operationsFixture(async (db, tenant, other) => {
   const now = 1800000000000, ids = await seedOperationLicense(db, tenant, now);
   const service = new Operations(db, tenant.id), foreign = new Operations(db, other.id);

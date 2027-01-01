@@ -547,6 +547,32 @@ test("buyer and seller views and metrics apply current suffixes without rewritin
   assert.equal((await app.inject({ url: "/api/v1/tenants/primary/seller/overview", headers: sellerHeaders })).json().metrics.seats.used, 1);
 });
 
+test("a prepaid license authorizes activation only once the first period starts", async () => {
+  let now = Date.now();
+  const start = now + 60000;
+  const clocked = new Licenses(db, secret, [], primaryTenant, () => now);
+  const first = snapshot.grants[0]!;
+  first.periodStart = start;
+  first.periodEnd = start + 1000;
+  snapshot.grants.push(
+    { ...first, id: "next", invoiceId: "next", periodStart: start + 1000, periodEnd: start + 2000 },
+  );
+  const { key, license } = await purchase();
+  const activate = () => clocked.activate(key, "site-001", "https://example.test", "example-pro");
+  assert.equal(Number(license.paid_through), start + 2000);
+  await assert.rejects(activate(), { code: "not_entitled" });
+  assert.equal((await tenantMetrics(db, primaryTenant, now)).licenses.entitled, 0);
+  now = start;
+  const activation = await activate();
+  assert.equal(activation.paidThrough, start + 2000);
+  assert.equal(activation.siteAllowance, 1);
+  now = start + 1000;
+  assert.equal((await clocked.status(activation.token)).entitled, true);
+  now = start + 2000;
+  assert.equal((await clocked.status(activation.token)).entitled, false);
+  await assert.rejects(activate(), { code: "not_entitled" });
+});
+
 test("future paid downgrade preserves seats through the larger paid period then enforces the lower allowance", async () => {
   let now = Date.now();
   const clocked = new Licenses(db, secret, [], primaryTenant, () => now);

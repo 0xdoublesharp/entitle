@@ -621,6 +621,13 @@ export async function buildApp(
     }
     if (closing) return;
     const s = await makeEnvironment(tenant, true);
+    const now = Date.now();
+    await db("renewal_checkouts")
+      .where({ tenant_id: tenant.id })
+      .whereNull("stripe_session_id")
+      .andWhere("lease_until", "<=", now)
+      .andWhere("updated_at", "<=", now - 25 * 3600000)
+      .delete();
     const operations = new Operations(db, tenant.id);
     let cursor = notificationCursors.get(tenant.id) ?? null;
     for (let page = 0; page < 5; page++) {

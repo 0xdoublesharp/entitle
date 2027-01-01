@@ -6,12 +6,15 @@ import {
 } from "./account-management.ts";
 import { sealPrivacyAttribution } from "./privacy-attribution.ts";
 import { recordBusinessEvent } from "./business-events.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import type { Knex } from "knex";
 import type { DB, License, Plan, Customer, Job, Tx } from "./db.ts";
 import { lock } from "./db.ts";
 import { reconcileBundlePayment, type CheckoutEvidence } from "./bundle-orders.ts";
 import { hash, random, seal, unseal } from "./crypto.ts";
-import { licenseCanRenew, type Licenses } from "./licensing.ts";
+import { licenseCanRenew, subscriptionCanRenew, type Licenses } from "./licensing.ts";
+import { Affiliates } from "./affiliates.ts";
 import { AppError, check } from "./errors.ts";
 import { DeferredJob, runQueue, assertQueueLease, type WorkerQueueOptions } from "./queue.ts";
 import { withWorkerTurn, workerTurn } from "./worker-continuation.ts";
@@ -33,6 +36,8 @@ export interface BillingSnapshot {
   oneTimePaymentId?: string;
   oneTimeSession?: CheckoutEvidence;
   renewLicenseId?: string | undefined;
+  renewalAttemptId?: string | undefined;
+  affiliateCode?: string | undefined;
   customerId: string;
   email: string;
   billingStatus: string;
@@ -46,6 +51,8 @@ export interface BillingSnapshot {
     currency: string;
     paidMinor: number;
     refundedMinor: number;
+    paidAt?: number;
+    disputed?: boolean;
     regionalCountry?: string;
     regionalReview?: boolean;
   }[];
@@ -70,6 +77,7 @@ export function reconciliationLockId(tenantId: string, subscriptionId: string) {
 }
 // Keep multi-row statements under SQLite's compound SELECT and bind limits.
 const billingBatchSize = 100;
+const inBillingRun = new AsyncLocalStorage<boolean>();
 async function writeInvoiceMetrics(
   tx: Tx,
   tenantId: string,
@@ -110,17 +118,34 @@ async function writeInvoiceMetrics(
     turn?.work();
   }
 }
-async function existingGrantEnds(tx: Tx, tenantId: string, paid: PaidGrant[]) {
+function grantPaidAtByInvoice(paid: readonly PaidGrant[]) {
+  const paidAt = new Map<string, number>();
+  for (const g of paid) {
+    const prev = paidAt.get(g.invoiceId);
+    if (prev === undefined || g.paidAt < prev) paidAt.set(g.invoiceId, g.paidAt);
+  }
+  return paidAt;
+}
+
+type RecordedGrant = {
+  id: string;
+  invoice_id: string;
+  license_id: string;
+  period_end: number;
+  price_id: string | null;
+  subscription_id: string | null;
+};
+async function recordedGrants(tx: Tx, tenantId: string, paid: PaidGrant[]) {
   const turn = workerTurn();
-  const ends = new Map<string, number>();
+  const recorded = new Map<string, RecordedGrant>();
   for (let i = 0; i < paid.length; i += billingBatchSize) {
     const ids = paid.slice(i, i + billingBatchSize).map((grant) => grant.id);
     const query = tx("grants").where({ tenant_id: tenantId }).whereIn("id", ids)
-      .select("id", "period_end");
-    const rows = turn ? await turn.rows<{ id: string; period_end: number }>(query) : await query;
-    for (const row of rows) ends.set(row.id, Number(row.period_end));
+      .select("id", "invoice_id", "license_id", "period_end", "price_id", "subscription_id");
+    const rows = turn ? await turn.rows<RecordedGrant>(query) : await query;
+    for (const row of rows) recorded.set(row.id, row);
   }
-  return ends;
+  return recorded;
 }
 export class Billing {
   db: DB;
@@ -143,6 +168,154 @@ export class Billing {
       graceDays: privacy.purchasePolicy?.graceDays,
     });
   }
+  private async grantProjection(tx: Tx, l: License) {
+    const turn = workerTurn();
+    type GrantProjection = { plan_id: string; period_end: number; site_allowance: number };
+    // Keep fully credited rows as evidence without extending paid access.
+    const grantsQuery = tx("grants")
+      .join("plans", function () {
+        this.on("plans.tenant_id", "grants.tenant_id").andOn("plans.id", "grants.plan_id");
+      })
+      .where({ "grants.tenant_id": this.licensing.tenant.id, license_id: l.id })
+      .whereRaw("?? > ??", ["period_end", "period_start"])
+      .orderBy("period_start", "desc")
+      .orderBy("paid_at", "desc")
+      .orderBy("grants.id", "desc")
+      .select<GrantProjection[]>("grants.plan_id", "grants.period_end", "plans.site_allowance");
+    const grants = turn
+      ? await turn.rows<GrantProjection>(grantsQuery)
+      : await grantsQuery;
+    turn?.work(grants.length);
+    const current = grants[0];
+    const projected = await this.licensing.effective(
+      {
+        ...l,
+        plan_id: current?.plan_id ?? l.plan_id,
+        site_allowance: current?.site_allowance ?? l.site_allowance,
+      },
+      tx,
+    );
+    const paidThrough = grants.reduce(
+      (end, grant) => Math.max(end, Number(grant.period_end)), 0,
+    );
+    return {
+      paid_through: paidThrough,
+      plan_id: projected.plan_id,
+      site_allowance: projected.site_allowance,
+    };
+  }
+
+  private async applyGrants(
+    tx: Tx, license: License, paid: PaidGrant[], plans: Map<string, Plan>,
+    recorded: Map<string, RecordedGrant>, subscriptionId: string, excluded?: Set<string>,
+  ) {
+    const tenant_id = this.licensing.tenant.id;
+    let changed = false;
+    for (const g of paid) {
+      workerTurn()?.work();
+      const plan = plans.get(g.priceId)!;
+      check(plan.product_id === license.product_id, 409, "billing_product_conflict",
+        "A subscription cannot move across products.");
+      const previous = recorded.get(g.id);
+      const end = excluded?.has(g.invoiceId) ? g.periodStart : g.periodEnd;
+      const identity = { id: g.id, license_id: license.id, invoice_id: g.invoiceId };
+      if (previous) {
+        check(previous.license_id === license.id && previous.invoice_id === g.invoiceId,
+          409, "billing_mismatch", "The invoice line belongs to a different license or invoice.");
+        if (
+          Number(previous.period_end) === end &&
+          previous.price_id === g.priceId &&
+          previous.subscription_id === subscriptionId
+        ) continue;
+        await tx("grants")
+          .where({ tenant_id, ...identity })
+          .update({ period_end: end, price_id: g.priceId, subscription_id: subscriptionId });
+      } else {
+        await tx("grants").insert({
+          tenant_id, ...identity, plan_id: plan.id, price_id: g.priceId,
+          subscription_id: subscriptionId, period_start: g.periodStart,
+          period_end: end, paid_at: g.paidAt,
+        });
+      }
+      recorded.set(g.id, {
+        ...identity, period_end: end, price_id: g.priceId, subscription_id: subscriptionId,
+      });
+      changed = true;
+    }
+    return changed;
+  }
+
+  private async reconcileSuperseded(
+    tx: Knex.Transaction, snapshot: BillingSnapshot, paid: PaidGrant[], plans: Map<string, Plan>,
+    recorded: Map<string, RecordedGrant>,
+  ) {
+    const tenant_id = this.licensing.tenant.id;
+    const turn = workerTurn();
+    // An old subscription no longer owns the billing status or key, but its
+    // recorded lines still identify the license that paid adjustments affect.
+    const owners = new Set([...recorded.values()].map(row => row.license_id));
+    const unsettled = snapshot.unsettledInvoiceIds ?? [];
+    for (let i = 0; i < unsettled.length; i += billingBatchSize) {
+      const batch = unsettled.slice(i, i + billingBatchSize);
+      turn?.work(batch.length);
+      const rows = await tx("grants").where({ tenant_id }).whereIn("invoice_id", batch)
+        .distinct("license_id").limit(2);
+      for (const row of rows) owners.add(row.license_id);
+    }
+    if (!owners.size) return false;
+    check(owners.size === 1, 409, "billing_mismatch", "Subscription grants must belong to one license.");
+    const id = owners.values().next().value!;
+    const license = await tx<License>("licenses").where({ tenant_id, id }).first();
+    check(license && license.provenance !== "complimentary" && await tx("customers").where({
+      tenant_id, id: license.customer_id, stripe_id: snapshot.customerId,
+    }).first("id"), 409, "billing_customer_conflict", "Billing customer cannot change license ownership.");
+
+    // Keep zero-length rows as replay evidence. A won dispute or restored
+    // credit can reinstate a line from the next canonical snapshot.
+    const unsettledSet = new Set(unsettled);
+    const excluded = new Set(unsettledSet);
+    const latestInvoices = new Map<string, NonNullable<BillingSnapshot["invoices"]>[number]>();
+    for (const invoice of snapshot.invoices ?? []) {
+      turn?.work();
+      latestInvoices.set(invoice.invoiceId, invoice);
+    }
+    for (const invoice of latestInvoices.values()) {
+      turn?.work();
+      if (invoice.disputed || (invoice.paidMinor > 0 && invoice.refundedMinor >= invoice.paidMinor))
+        excluded.add(invoice.invoiceId);
+      else if (!unsettledSet.has(invoice.invoiceId)) excluded.delete(invoice.invoiceId);
+    }
+    let changed = await this.applyGrants(
+      tx, license, paid, plans, recorded, snapshot.subscriptionId, excluded,
+    );
+    // A reversed credit may no longer have any lines in the paid list.
+    const ids = [...excluded];
+    for (let i = 0; i < ids.length; i += billingBatchSize) {
+      const batch = ids.slice(i, i + billingBatchSize);
+      turn?.work(batch.length);
+      const count = await tx("grants").where({ tenant_id, license_id: id }).whereIn("invoice_id", batch)
+        .whereRaw("?? > ??", ["period_end", "period_start"])
+        .update({ period_end: tx.ref("period_start") });
+      changed ||= count > 0;
+    }
+    if (changed) {
+      const projection = await this.grantProjection(tx, license);
+      await tx("licenses").where({ tenant_id, id }).increment("lock_version", 1).update(projection);
+      if (projection.paid_through > Number(license.paid_through))
+        await recordBusinessEvent(tx, tenant_id, "license.renewed", license.id, String(projection.paid_through));
+    }
+    await new Affiliates(this.db, tenant_id, this.licensing.now).reconcileBillingCommissions(tx, {
+      affiliateCode: snapshot.affiliateCode,
+      licenseId: license.id,
+      customerId: license.customer_id,
+      productId: license.product_id,
+      invoices: snapshot.invoices,
+      grantPaidAt: grantPaidAtByInvoice(paid),
+      unsettledInvoiceIds: snapshot.unsettledInvoiceIds,
+    });
+    return true;
+  }
+
   async reconcile(subscriptionId: string) {
     const turn = workerTurn();
     if (
@@ -249,7 +422,58 @@ export class Billing {
           check(!l && !expected, 502, "billing_payment_incomplete", "The Stripe payment is not fully captured.");
         }
         const first = paid.find((g) => g.periodEnd > g.periodStart);
-        if (!l && !first) return true;
+        const recorded = l ? undefined : await recordedGrants(tx, this.licensing.tenant.id, paid);
+        // Only an invoice linked to an existing grant can bypass a purchase
+        // hold. An unrelated new checkout must still pass the capacity check.
+        const knownInvoices = recorded?.size && new Set([...recorded.values()].map(row => row.invoice_id));
+        const matchedInvoice = knownInvoices && s.invoices?.some(invoice => knownInvoices.has(invoice.invoiceId));
+        if (recorded && (matchedInvoice || s.unsettledInvoiceIds?.length) &&
+          await this.reconcileSuperseded(tx, s, paid, plans, recorded)) {
+          await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
+          return true;
+        }
+        const clearMatchingRenewal = async () => {
+          if (!s.renewLicenseId) return;
+          const now = Date.now();
+          const match = tx("renewal_checkouts").where({
+            tenant_id: this.licensing.tenant.id,
+            license_id: s.renewLicenseId,
+          });
+          if (s.oneTimePaymentId) match.andWhere({ stripe_session_id: s.oneTimePaymentId });
+          else if (s.renewalAttemptId) match.andWhere({ attempt_id: s.renewalAttemptId });
+          else return;
+          const existing = await match
+            .clone()
+            .first<{ lease_until: number }>("lease_until");
+          if (!existing) return;
+          if (Number(existing.lease_until) > now) {
+            if (inBillingRun.getStore())
+              throw new DeferredJob(Number(existing.lease_until) + 1000, "resource_budget");
+            throw new AppError(
+              409,
+              "renewal_checkout_pending",
+              "A renewal checkout lease is currently active for this license. Retry shortly.",
+            );
+          }
+          await match.andWhere("lease_until", "<=", now).delete();
+        };
+        if (!l && !first) {
+          if (s.renewLicenseId) {
+            const deadSub =
+              !s.oneTimePaymentId &&
+              (subscriptionCanRenew(s.billingStatus) || s.fullyRefunded);
+            const deadOneTime =
+              !!s.oneTimePaymentId &&
+              (s.oneTimeSession?.sessionStatus === "expired" ||
+                s.oneTimeSession?.failed === true ||
+                (s.oneTimeSession?.sessionStatus === "complete" &&
+                  s.oneTimeSession.paymentStatus === "no_payment_required" &&
+                  (s.oneTimeSession.amountTotal ?? 0) === 0) ||
+                s.fullyRefunded);
+            if (deadSub || deadOneTime) await clearMatchingRenewal();
+          }
+          return true;
+        }
         if (!l) {
           // An open checkout reserves no authority to issue a new license.
           // Existing subscriptions still reconcile renewals, refunds and disputes.
@@ -271,10 +495,7 @@ export class Billing {
           }
         }
         await writeInvoiceMetrics(tx, this.licensing.tenant.id, s.invoices);
-        // Old grants still identify superseded payments after a renewal.
-        // Never issue a second key or change the renewed entitlement on replay.
-        let existing = l ? undefined : await existingGrantEnds(tx, this.licensing.tenant.id, paid);
-        if (existing?.size) return true;
+        if (recorded?.size) return this.reconcileSuperseded(tx, s, paid, plans, recorded);
         let c = await tx<Customer>("customers")
           .where({
             tenant_id: this.licensing.tenant.id,
@@ -325,6 +546,17 @@ export class Billing {
           ) {
             renewed = true;
             l = { ...target, ...providerBinding, provenance: "paid", expires_at: null };
+          } else {
+            if (s.fullyRefunded) {
+              await clearMatchingRenewal();
+              return true;
+            }
+            check(
+              false,
+              409,
+              "renewal_conflict",
+              "The target license is no longer eligible for renewal; review and refund any duplicate payment.",
+            );
           }
         }
         const created = !l;
@@ -367,76 +599,33 @@ export class Billing {
             .where({ tenant_id: this.licensing.tenant.id, license_id: l.id })
             .whereIn("invoice_id", batch).delete();
         }
-        existing ??= await existingGrantEnds(tx, this.licensing.tenant.id, paid);
-        for (const g of paid) {
-          turn?.work();
-          const p = plans.get(g.priceId)!;
-          check(
-            p.product_id === l.product_id,
-            409,
-            "billing_product_conflict",
-            "A subscription cannot move across products.",
-          );
-          const previousEnd = existing.get(g.id);
-          if (previousEnd === undefined)
-            await tx("grants").insert({
-              tenant_id: this.licensing.tenant.id,
-              id: g.id,
-              license_id: l.id,
-              invoice_id: g.invoiceId,
-              plan_id: p.id,
-              period_start: g.periodStart,
-              period_end: g.periodEnd,
-              paid_at: g.paidAt,
-            });
-          else if (previousEnd !== g.periodEnd)
-            await tx("grants").where({
-              tenant_id: this.licensing.tenant.id,
-              license_id: l.id,
-              id: g.id,
-              invoice_id: g.invoiceId,
-            }).update({ period_end: g.periodEnd });
-          existing.set(g.id, g.periodEnd);
-        }
-        type GrantProjection = { plan_id: string; period_end: number; site_allowance: number };
-        // Keep fully credited rows as evidence without extending paid access.
-        const grantsQuery = tx("grants")
-          .join("plans", function () {
-            this.on("plans.tenant_id", "grants.tenant_id").andOn("plans.id", "grants.plan_id");
-          })
-          .where({ "grants.tenant_id": this.licensing.tenant.id, license_id: l.id })
-          .whereRaw("?? > ??", ["period_end", "period_start"])
-          .orderBy("period_start", "desc")
-          .orderBy("paid_at", "desc")
-          .orderBy("grants.id", "desc")
-          .select<GrantProjection[]>("grants.plan_id", "grants.period_end", "plans.site_allowance");
-        const grants = turn
-          ? await turn.rows<GrantProjection>(grantsQuery)
-          : await grantsQuery;
-        turn?.work(grants.length);
-        const current = grants[0];
-        const projected = await this.licensing.effective(
-          {
-            ...l,
-            plan_id: current?.plan_id ?? l.plan_id,
-            site_allowance: current?.site_allowance ?? l.site_allowance,
-          },
-          tx,
-        );
-        const paidThrough = grants.reduce(
-          (end, grant) => Math.max(end, Number(grant.period_end)), 0,
-        );
+        await this.applyGrants(tx, l, paid, plans,
+          recorded ?? await recordedGrants(tx, this.licensing.tenant.id, paid),
+          s.subscriptionId);
+        const projection = await this.grantProjection(tx, l);
+        const paidThrough = projection.paid_through;
         await tx("licenses")
           .where({ tenant_id: this.licensing.tenant.id, id: l.id })
           .update({
-            paid_through: paidThrough,
-            plan_id: projected.plan_id,
-            site_allowance: projected.site_allowance,
+            ...projection,
             billing_status: s.billingStatus,
             suspended: s.suspended ? 1 : 0,
             refund_revoked: l.refund_revoked || s.fullyRefunded ? 1 : 0,
             ...(renewed ? { ...providerBinding, provenance: "paid", expires_at: null } : {}),
           });
+        if (renewed)
+          await tx("renewal_checkouts")
+            .where({ tenant_id: this.licensing.tenant.id, license_id: l.id })
+            .delete();
+        await new Affiliates(this.db, this.licensing.tenant.id, this.licensing.now).reconcileBillingCommissions(tx, {
+          affiliateCode: s.affiliateCode,
+          licenseId: l.id,
+          customerId: l.customer_id,
+          productId: l.product_id,
+          invoices: s.invoices,
+          grantPaidAt: grantPaidAtByInvoice(paid),
+          unsettledInvoiceIds: s.unsettledInvoiceIds,
+        });
         if (created)
           await recordBusinessEvent(
             tx,
@@ -645,7 +834,30 @@ export class Billing {
       const subscription = await resolveSubscription(event);
       if (subscription) await this.reconcile(subscription);
       await this.db.transaction(async (tx) => {
+        await lock(tx, "billing", this.licensing.tenant.id);
         await assertQueueLease(tx);
+        if (
+          !subscription &&
+          event.type === "checkout.session.expired" &&
+          typeof event.data.object.id === "string"
+        ) {
+          const now = Date.now();
+          const held = await tx("renewal_checkouts")
+            .where({
+              tenant_id: this.licensing.tenant.id,
+              stripe_session_id: event.data.object.id,
+            })
+            .first<{ lease_until: number }>("lease_until");
+          if (held && Number(held.lease_until) > now)
+            throw new DeferredJob(Number(held.lease_until) + 1000, "resource_budget");
+          await tx("renewal_checkouts")
+            .where({
+              tenant_id: this.licensing.tenant.id,
+              stripe_session_id: event.data.object.id,
+            })
+            .andWhere("lease_until", "<=", now)
+            .delete();
+        }
         await tx("billing_events")
           .where({ tenant_id: this.licensing.tenant.id, id: eventId })
           .update({ processed_at: Date.now() });
@@ -655,15 +867,17 @@ export class Billing {
       this.db,
       "work",
       async (job) => {
-        if (worker) await withWorkerTurn({
-          db: this.db, secret: this.licensing.secret, job, table: "work",
-          tenantId: this.licensing.tenant.id,
-          budgetMs: worker.budgetMs, maxRequests: worker.maxRequests,
-          maxFacts: worker.maxFacts, maxBytes: worker.maxBytes,
-          maxApplyRecords: worker.maxApplyRecords, maxApplyWork: worker.maxApplyWork, applyMs: worker.applyMs,
-          onBeginApply: worker.onBeginApply,
-        }, () => handle(job));
-        else await handle(job);
+        await inBillingRun.run(true, async () => {
+          if (worker) await withWorkerTurn({
+            db: this.db, secret: this.licensing.secret, job, table: "work",
+            tenantId: this.licensing.tenant.id,
+            budgetMs: worker.budgetMs, maxRequests: worker.maxRequests,
+            maxFacts: worker.maxFacts, maxBytes: worker.maxBytes,
+            maxApplyRecords: worker.maxApplyRecords, maxApplyWork: worker.maxApplyWork, applyMs: worker.applyMs,
+            onBeginApply: worker.onBeginApply,
+          }, () => handle(job));
+          else await handle(job);
+        });
       },
       worker ? 1 : 20,
       this.licensing.tenant.id,

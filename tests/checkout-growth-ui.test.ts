@@ -166,6 +166,7 @@ const mountBuyer = async (
     offers: unknown[];
     standaloneProducts?: unknown[];
     guest?: boolean;
+    loader?: CheckoutLoader;
     onAccount?: () => Response | Promise<Response> | undefined;
     checkout?: (body: Record<string, unknown>) => Response | undefined;
   },
@@ -207,7 +208,7 @@ const mountBuyer = async (
         throw Error(`Unexpected request to ${url}`);
     }
   };
-  app = mountCustomerApp("#app", fetcher, checkoutLoader);
+  app = mountCustomerApp("#app", fetcher, bundleOptions?.loader ?? checkoutLoader);
   await flush();
   return checkouts;
 };
@@ -258,6 +259,20 @@ test("checkout keeps the reviewed purchase email while refreshing a signed-in bu
   await chooseBundleProduct("publisher-plugin");
   await submit(".bundle-checkout-form");
   assert.partialDeepStrictEqual(checkouts[1], { email: "buyer@example.test" });
+});
+
+test("a billing delay does not offer to replace a subscription that can still charge", async () => {
+  await mountBuyer("renew=l-renew", [
+    license({ billing_status: "past_due" }),
+    license({ id: "l-active", billing_status: "active" }),
+    license({ id: "l-unpaid", billing_status: "unpaid" }),
+    license({ id: "l-canceling", billing_status: "canceling", entitled: true }),
+    license({ id: "l-future", billing_status: "active", provenance: "paid", paid_through: 0 }),
+  ]);
+  assert.match(dom.document.body.textContent!, /Pending/);
+  assert.match(dom.document.body.textContent!, /Cancels at period end/);
+  assert.ok(!dom.document.querySelector("#renewal-notice"));
+  assert.doesNotMatch(dom.document.body.textContent!, /Renew license/);
 });
 
 test("renewal uses the license holder's email even after editing an ordinary purchase", async () => {
@@ -422,6 +437,39 @@ test("bundle checkout enforces group limits and retries the same reviewed select
   assert.match(element(".bundle-checkout-review").textContent!, /Starter Pack.*Roadrunner.*Publisher plugin/s);
 });
 
+test("bundle Elements retries replace expired and paid requests but retain unsettled attempts", async () => {
+  let change!: (value: CheckoutSession) => void;
+  const checkouts = await mountBuyer("bundle=starter-pack", [], false, {
+    offers: [bundleOffer],
+    loader: async (...args) => {
+      const stripe = await checkoutLoader(...args);
+      return {
+        initCheckoutElementsSdk: (options) => ({
+          ...stripe!.initCheckoutElementsSdk(options),
+          on(_, callback) { change = callback; },
+        }),
+      };
+    },
+  }) as { requestId: string }[];
+  await chooseBundleProduct("roadrunner");
+  await chooseBundleProduct("publisher-plugin");
+  await submit(".bundle-checkout-form");
+  change({ ...session, status: { type: "expired" } });
+  await flush();
+  await click("Retry secure checkout");
+  assert.notEqual(checkouts[1]!.requestId, checkouts[0]!.requestId);
+  change({ ...session, status: { type: "complete", paymentStatus: "paid" } });
+  await flush();
+  await click("Close checkout");
+  await submit(".bundle-checkout-form");
+  assert.notEqual(checkouts[2]!.requestId, checkouts[1]!.requestId);
+  change({ ...session, status: { type: "complete", paymentStatus: "unpaid" } });
+  await flush();
+  await click("Close checkout");
+  await submit(".bundle-checkout-form");
+  assert.equal(checkouts[3]!.requestId, checkouts[2]!.requestId);
+});
+
 test("fixed bundles list every product and a stale revision refreshes the offer", async () => {
   const fixed = {
     ...bundleOffer,
@@ -494,10 +542,12 @@ test("bundle-only storefronts preserve picks through search and start a new requ
   await submit(".bundle-checkout-form");
   await submit(".bundle-checkout-form");
   await submit(".bundle-checkout-form");
-  const [expired, replacement, pending] = checkouts as { requestId: string; productIds: string[] }[];
+  await submit(".bundle-checkout-form");
+  const [expired, replacement, pending, next] = checkouts as { requestId: string; productIds: string[] }[];
   assert.deepEqual(expired?.productIds, ["starship", "publisher-plugin"]);
   assert.notEqual(expired?.requestId, replacement?.requestId);
   assert.equal(replacement?.requestId, pending?.requestId);
+  assert.notEqual(next!.requestId, pending!.requestId);
 });
 
 test("switching bundle offers resets picks and applies the new minimum and purchase email", async () => {
@@ -1193,4 +1243,51 @@ test("seller can opt in, preview, and cap regional prices", async () => {
   await submit("#tax-settings");
   assert.match(element("#regional-settings").textContent!, /Buyers see standard prices/);
   assert.deepEqual(writes, [{ regionalPricing: { ...regionalPricing, enabled: true, maxDiscount: 40 } }]);
+});
+
+test("URL affiliate parameters prefer affiliate over ref and fall back cleanly when invalid or mismatched", async () => {
+  for (const [query, code, message, status] of [
+    ["ref=producthunt", "affiliate_code_not_found", "Not found", 404],
+    ["ref=OTHERPROD", "affiliate_code_product_mismatch", "Wrong product", 409],
+    ["ref=EXPIREDLINK", "invalid_promotion_code", "Expired promo", 400],
+    ["ref=FREELINK", "zero_amount_promotion", "Zero total promo", 400],
+  ] as const) {
+    app?.unmount();
+    const checkouts = await mountBuyer(query, [], true, {
+      offers: [],
+      checkout: (body) =>
+        body.affiliateCode
+          ? Response.json({ error: { code, message } }, { status })
+          : undefined,
+    });
+    await input("#checkout-email", "buyer@example.test");
+    await submit(".checkout-form");
+    await flush();
+    assert.equal(checkouts.length, 2);
+    assert.equal((checkouts[0] as Record<string, unknown>).affiliateCode, query.split("=")[1]);
+    assert.equal("affiliateCode" in (checkouts[1] as Record<string, unknown>), false);
+    assert.ok(dom.document.querySelector("#stripe-payment"));
+    assert.equal(dom.document.querySelector(".error-banner"), null);
+  }
+
+  app?.unmount();
+  const preferred = await mountBuyer("ref=producthunt&affiliate=PARTNER1", [], true, { offers: [] });
+  await input("#checkout-email", "buyer@example.test");
+  await submit(".checkout-form");
+  assert.equal(preferred.length, 1);
+  assert.equal((preferred[0] as Record<string, unknown>).affiliateCode, "PARTNER1");
+  assert.ok(dom.document.querySelector("#stripe-payment"));
+
+  app?.unmount();
+  const invalidTypedPromo = await mountBuyer("affiliate=PARTNER1&promo=BADPROMO", [], true, {
+    offers: [],
+    checkout: () =>
+      Response.json({ error: { code: "invalid_promotion_code", message: "Unknown promotion code." } }, { status: 400 }),
+  });
+  await input("#checkout-email", "buyer@example.test");
+  await submit(".checkout-form");
+  assert.equal(invalidTypedPromo.length, 1);
+  assert.equal((invalidTypedPromo[0] as Record<string, unknown>).promotionCode, "BADPROMO");
+  assert.equal(dom.document.querySelector("#stripe-payment"), null);
+  assert.match(element(".error-banner").textContent!, /Unknown promotion code/);
 });

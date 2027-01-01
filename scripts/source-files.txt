@@ -129,6 +129,7 @@ scripts/distribution.ts
 scripts/frontend-build.ts
 scripts/local-s3.ts
 scripts/qualify-joomla.ts
+scripts/run-tests.ts
 scripts/setup-local.ts
 scripts/source-files.txt
 scripts/start.ts
@@ -210,10 +211,12 @@ src/migrations/023_licensing_commerce_growth.ts
 src/migrations/024_bundle_offers.ts
 src/migrations/025_platform_evolution.ts
 src/migrations/026_regional_pricing.ts
+src/migrations/027_golive_hardening.ts
 src/oidc-api.ts
 src/oidc-client.ts
 src/oidc-publishing.ts
 src/oidc-schema.ts
+src/operation-queries.ts
 src/operations-api.ts
 src/operations.ts
 src/operator.ts

@@ -1,6 +1,7 @@
 import type { DB, Job, Tx, TenantContext } from "./db.ts";
 import { seal, unseal } from "./crypto.ts";
 import { runQueue, DeferredJob } from "./queue.ts";
+import { readSettings, verifiedNotices } from "./operation-queries.ts";
 export interface Message {
   to: string;
   subject: string;
@@ -53,7 +54,20 @@ export class Outbox {
       const current = await this.db<Job>("emails")
         .where({ id: job.id, tenant_id: this.tenant.id })
         .first();
-      if (current?.state === "canceled") return;
+      if (current?.state !== "running" || current.lease_owner !== job.lease_owner) return;
+      if (current.kind === "lifecycle") {
+        const now = Date.now();
+        const settings = await readSettings(this.db, this.tenant.id);
+        const notice = settings.notificationsEnabled && Number(current.created_at) > now - 72 * 3600000 &&
+          await verifiedNotices(this.db, this.tenant.id, now, settings.warningDays)
+            .where("n.id", current.id).first("c.email");
+        if (!notice || notice.email !== this.message(current).to) {
+          await this.db("emails").where({
+            tenant_id: this.tenant.id, id: current.id, state: "running", lease_owner: job.lease_owner,
+          }).update({ state: "canceled", payload: "", lease_until: 0, lease_owner: null });
+          return;
+        }
+      }
       // Reserve SMTP attempts durably, before network I/O. A lost SMTP reply
       // consumes budget too; deferral never discards the encrypted key.
       const day=Math.floor(Date.now()/86400000),id=`${this.tenant.id}:email-budget:${day}`;
@@ -62,7 +76,7 @@ export class Outbox {
         return tx("locks").where({id}).andWhere("version","<",this.dailyLimit).increment("version",1);
       });
       if(!allowed)throw new DeferredJob((day+1)*86400000);
-      await this.mailer.send(this.message(job));
+      await this.mailer.send(this.message(current));
     }, limit, this.tenant.id, signal ? { signal } : undefined);
   }
 }

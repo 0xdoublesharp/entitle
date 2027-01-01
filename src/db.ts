@@ -59,6 +59,7 @@ const migrationNames = [
   "024_bundle_offers",
   "025_platform_evolution",
   "026_regional_pricing",
+  "027_golive_hardening",
 ] as const;
 
 // Knex's migration listing can create its metadata tables. Serving roles only
@@ -137,7 +138,9 @@ export async function migrate(db: DB) {
                                                         ? import("./migrations/024_bundle_offers.ts")
                                                         : m === "025_platform_evolution"
                                                           ? import("./migrations/025_platform_evolution.ts")
-                                                          : import("./migrations/026_regional_pricing.ts"),
+                                                          : m === "026_regional_pricing"
+                                                            ? import("./migrations/026_regional_pricing.ts")
+                                                            : import("./migrations/027_golive_hardening.ts"),
     },
   });
 }
@@ -195,6 +198,7 @@ export const tables = [
   "billing_events",
   "installations",
   "grants",
+  "renewal_checkouts",
   "bundle_order_items",
   "bundle_orders",
   "bundle_offers",

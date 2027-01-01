@@ -2,6 +2,8 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createPrivateKey,
+  createPublicKey,
   randomBytes,
   randomUUID,
   scrypt as derive,
@@ -206,9 +208,58 @@ const shapes = {
       license_id: uuid,
       invoice_id: identifier,
       plan_id: uuid,
+      price_id: identifier.nullable().default(null),
+      subscription_id: identifier.nullable().default(null),
       period_start: number,
       period_end: number,
       paid_at: number,
+    })
+    .strict(),
+  affiliates: z
+    .object({
+      ...own,
+      id: uuid,
+      name: z.string().min(1).max(150),
+      email: z.email().max(254),
+      status: z.enum(["active", "paused", "revoked"]),
+      commission_type: z.enum(["percent", "fixed"]),
+      commission_value: number.min(1).max(99999999),
+      recurring: flag,
+      hold_days: z.number().int().min(0).max(365),
+      created_at: number,
+      updated_at: number,
+    })
+    .strict(),
+  affiliate_codes: z
+    .object({
+      ...own,
+      id: uuid,
+      affiliate_id: uuid,
+      code: z.string().regex(/^[A-Z0-9_-]{2,64}$/),
+      product_id: uuid.nullable(),
+      promotion_code: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).nullable(),
+      active: flag,
+      clicks: number,
+      created_at: number,
+    })
+    .strict(),
+  affiliate_commissions: z
+    .object({
+      ...own,
+      id: uuid,
+      affiliate_id: uuid,
+      affiliate_code_id: uuid,
+      license_id: uuid.nullable(),
+      customer_id: uuid.nullable(),
+      order_reference: z.string().min(1).max(150),
+      currency,
+      gross_minor: number.min(1),
+      commission_minor: number,
+      status: z.enum(["pending", "approved", "paid", "reversed"]),
+      available_at: number,
+      paid_at: number.nullable(),
+      reversed_at: number.nullable(),
+      created_at: number,
     })
     .strict(),
   installations: z
@@ -349,6 +400,8 @@ const tenantShape = z
     regional_pricing: text.refine((value) => {
       try { return regionalPolicySchema.safeParse(JSON.parse(value)).success; } catch { return false; }
     }).nullable().default(null),
+    signing_public_key: text.nullable().default(null),
+    signing_private_key: text.nullable().default(null),
   })
   .strict();
 const blobShape = z
@@ -373,7 +426,14 @@ const schema = z
         Object.fromEntries(
           tableNames.map((name) => {
             const entries = z.array(shapes[name]).max(100000);
-            return [name, name.startsWith("bundle_") || name === "regional_prices" ? entries.default([]) : entries];
+            return [
+              name,
+              name.startsWith("bundle_") ||
+              name === "regional_prices" ||
+              name.startsWith("affiliate")
+                ? entries.default([])
+                : entries,
+            ];
           }),
         ),
       )
@@ -571,6 +631,29 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
     }
   }
   valid(count <= 100000);
+  if (
+    manifest.tenant.signing_public_key !== null ||
+    manifest.tenant.signing_private_key !== null
+  ) {
+    let matched = false;
+    if (
+      manifest.tenant.signing_public_key !== null &&
+      manifest.tenant.signing_private_key !== null
+    ) {
+      try {
+        const priv = createPrivateKey(manifest.tenant.signing_private_key);
+        if (priv.type === "private" && priv.asymmetricKeyType === "ed25519") {
+          const derived = createPublicKey(priv);
+          matched =
+            derived.export({ type: "spki", format: "pem" }) ===
+            manifest.tenant.signing_public_key;
+        }
+      } catch {
+        matched = false;
+      }
+    }
+    valid(matched);
+  }
   const find = (table: Table, id: string | number | null | undefined) =>
     sets[table].get(JSON.stringify([id]));
   for (const row of manifest.tables.products)
@@ -690,8 +773,41 @@ function validateManifest(input: unknown, maxBytes: number): Manifest {
           row.expires_at === null &&
           (hasComplimentaryIssuance ||
             (row.complimentary_request_id === null && row.complimentary_request_hash === null &&
-              row.issued_by === null && row.issued_at === null && row.internal_note === null)),
+              row.issued_by === null && row.issued_at === null)),
       );
+  }
+  const affiliateEmails = new Set<string>();
+  for (const row of manifest.tables.affiliates) {
+    const email = String(row.email).toLowerCase();
+    valid(
+      row.email === email &&
+        !affiliateEmails.has(email) &&
+        (row.commission_type !== "percent" || Number(row.commission_value) <= 10000),
+    );
+    affiliateEmails.add(email);
+  }
+  const affiliateCodes = new Set<string>();
+  for (const row of manifest.tables.affiliate_codes) {
+    const code = String(row.code);
+    valid(
+      find("affiliates", row.affiliate_id) &&
+        (row.product_id === null || find("products", row.product_id)) &&
+        !affiliateCodes.has(code),
+    );
+    affiliateCodes.add(code);
+  }
+  const commissionRefs = new Set<string>();
+  for (const row of manifest.tables.affiliate_commissions) {
+    const code = find("affiliate_codes", row.affiliate_code_id);
+    const ref = String(row.order_reference);
+    valid(
+      find("affiliates", row.affiliate_id) &&
+        code?.affiliate_id === row.affiliate_id &&
+        (row.license_id === null || find("licenses", row.license_id)) &&
+        (row.customer_id === null || find("customers", row.customer_id)) &&
+        !commissionRefs.has(ref),
+    );
+    commissionRefs.add(ref);
   }
   for (const row of manifest.tables.grants)
     valid(
@@ -885,6 +1001,7 @@ interface ExportEntry {
   bytes: number;
   leases: number;
   ready: boolean;
+  hasSigningKey: boolean;
 }
 export interface PortabilityFailure {
   operation: "cleanup" | "delete" | "create_cleanup" | "close";
@@ -945,6 +1062,7 @@ export class Portability {
     tenantId: string,
     passphrase: string,
     signal = new AbortController().signal,
+    exportOptions: { allowSigningKey?: boolean } = {},
   ) {
     const controller = new AbortController();
     const combined = AbortSignal.any([signal, controller.signal]);
@@ -953,6 +1071,7 @@ export class Portability {
       passphrase,
       combined,
       controller,
+      exportOptions.allowSigningKey ?? true,
     ).catch((error: unknown) => {
       check(
         !combined.aborted,
@@ -971,6 +1090,7 @@ export class Portability {
     passphrase: string,
     signal: AbortSignal,
     controller: AbortController,
+    allowSigningKey: boolean,
   ) {
     signal.throwIfAborted();
     password(passphrase);
@@ -999,6 +1119,7 @@ export class Portability {
         bytes: 0,
         leases: 0,
         ready: false,
+        hasSigningKey: false,
       };
     signal.throwIfAborted();
     this.entries.set(id, entry);
@@ -1062,10 +1183,36 @@ export class Portability {
             !pendingBundle, 409, "bundle_checkout_pending",
             "Reconcile all attempted bundle checkouts before transferring the workspace.",
           );
-          const selected = Object.keys(tenantShape.shape),
+          const now = Date.now();
+          const pendingRenewal = await tx("renewal_checkouts")
+            .where({ tenant_id: tenantId })
+            .andWhere(function () {
+              this.whereNotNull("stripe_session_id")
+                .orWhere("lease_until", ">", now)
+                .orWhere("updated_at", ">", now - 25 * 3600000);
+            })
+            .first("license_id");
+          check(
+            !pendingRenewal,
+            409,
+            "renewal_checkout_pending",
+            "Finish or clear pending license renewals before transferring the workspace.",
+          );
+          check(
+            allowSigningKey || !tenant.signing_private_key_cipher,
+            403,
+            "signing_key_owner_required",
+            "Exporting a workspace with an offline signing key requires an interactive workspace owner session with fresh transfer verification.",
+          );
+          const selected = Object.keys(tenantShape.shape).filter(
+              (name) => name !== "signing_private_key",
+            ),
             source = Object.fromEntries(
               selected.map((name) => [name, tenant[name]]),
             );
+          source.signing_private_key = tenant.signing_private_key_cipher
+            ? unseal<string>(tenant.signing_private_key_cipher, this.options.secret)
+            : null;
           source.stripe_account_id =
             tenant.stripe_account_id ??
             (tenantId === "primary" ? this.options.sourceStripeAccountId : "");
@@ -1283,6 +1430,7 @@ export class Portability {
         bytes.length +
         overhead;
       entry.blobs = manifest.blobs.map((blob) => blob.id);
+      entry.hasSigningKey = manifest.tenant.signing_private_key !== null;
       entry.expiresAt = Date.now() + this.options.ttlMs;
       entry.ready = true;
       result = { id, expiresAt: entry.expiresAt, blobs: [...entry.blobs] };
@@ -1315,8 +1463,19 @@ export class Portability {
     );
     return entry;
   }
-  async openExport(tenantId: string, id: string, fileId: string) {
+  async openExport(
+    tenantId: string,
+    id: string,
+    fileId: string,
+    openOptions: { allowSigningKey?: boolean } = {},
+  ) {
     const entry = this.entry(tenantId, id);
+    check(
+      (openOptions.allowSigningKey ?? true) || !entry.hasSigningKey,
+      403,
+      "signing_key_owner_required",
+      "Downloading an export that contains an offline signing key requires an interactive workspace owner session.",
+    );
     check(
       fileId === "manifest" || entry.blobs.includes(fileId),
       404,
@@ -1713,6 +1872,10 @@ export async function importPortability(
           collect_billing_address: source.collect_billing_address,
           allow_promotion_codes: source.allow_promotion_codes,
           regional_pricing: source.regional_pricing,
+          signing_public_key: source.signing_public_key,
+          signing_private_key_cipher: source.signing_private_key
+            ? seal(source.signing_private_key, options.secret)
+            : null,
           stripe_account_id: null,
           stripe_status: "platform",
           exempt: 1,

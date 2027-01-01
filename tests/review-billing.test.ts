@@ -12,6 +12,8 @@ import {
 } from "../src/billing.ts";
 import { Licenses } from "../src/licensing.ts";
 import { StripeBilling } from "../src/stripe.ts";
+import Stripe from "stripe";
+import { Affiliates } from "../src/affiliates.ts";
 import { loadConfig } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { hash } from "../src/crypto.ts";
@@ -546,6 +548,942 @@ test("Stripe customer creation never blocks unrelated reads and persists a stabl
     (await db("customers").where({ id: customer!.id }).first()).stripe_id,
     "cus_created",
   );
+});
+
+test("a late payment on a replaced subscription extends the original license exactly once", async () => {
+  const now = Date.now();
+  const original = snapshot({ billingStatus: "canceled", invoices: [
+    { invoiceId: "invoice", paidMinor: 2000, refundedMinor: 0, currency: "usd" },
+  ] });
+  let current = original;
+  const billing = new Billing(db, licenses, { snapshot: async () => current });
+  await billing.reconcile("sub");
+  const license = await db("licenses").first();
+  current = snapshot({
+    subscriptionId: "new", renewLicenseId: license.id, billingStatus: "active",
+    grants: [{ ...original.grants[0]!, id: "new", invoiceId: "new", periodEnd: now + 2 * 86400000 }],
+  });
+  await billing.reconcile("new");
+  current = original;
+  const end = now + 5 * 86400000;
+  current.grants.push({ ...original.grants[0]!, id: "late", invoiceId: "late", periodEnd: end });
+  current.invoices!.push({ invoiceId: "late", paidMinor: 2000, refundedMinor: 0, currency: "usd" });
+  await billing.reconcile("sub");
+  await billing.reconcile("sub");
+  assert.equal((await db("licenses")).length, 1);
+  const updated = await db("licenses").first();
+  assert.equal(updated.subscription_id, "new");
+  assert.equal(updated.billing_status, "active");
+  assert.equal(updated.key_hash, license.key_hash);
+  assert.equal(Number(updated.paid_through), end);
+  assert.equal((await db("grants").where({ license_id: license.id, id: "late" })).length, 1);
+  assert.equal((await db("emails")).length, 1);
+  assert.equal((await db("business_events").where({ type: "license.renewed" })).length, 2);
+});
+
+test("standard checkout rechecks plan availability after provider lookups", async (t) => {
+  await db("customers").insert({
+    tenant_id: "primary", id: "known", email: "owner@example.test", stripe_id: "cus_known",
+  });
+  const source = new StripeBilling(db, config, primaryTenant);
+  t.mock.method(source.stripe.prices, "retrieve", async () => {
+    await db("plans").where({ tenant_id: plan.tenant_id, id: plan.id }).update({ archived_at: Date.now() });
+    return { active: true, type: "recurring", unit_amount: 1000, recurring: { interval: "year", interval_count: 1 } };
+  });
+  const create = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  await assert.rejects(source.checkout(plan, "owner@example.test", "known"), {
+    status: 409, code: "plan_archived",
+  });
+  assert.equal(create.mock.callCount(), 0);
+});
+
+test("renewal checks the original subscription and rechecks eligibility after external calls", async (t) => {
+  const billing = new Billing(db, licenses, { snapshot: async () => snapshot() });
+  await billing.reconcile("sub");
+  const original = await db("licenses").first();
+  const source = new StripeBilling(db, config, primaryTenant);
+  let status = "active";
+  const subscription = t.mock.method(source.stripe.subscriptions, "retrieve", async (id: string) => {
+    assert.equal(id, "sub");
+    return { id, customer: "cus", status };
+  });
+  let revoke = false;
+  t.mock.method(source.stripe.prices, "retrieve", async () => {
+    if (revoke) await db("licenses").where({ id: original.id }).update({ revoked: 1 });
+    return { active: true, type: "recurring", unit_amount: 1000, recurring: { interval: "year", interval_count: 1 } };
+  });
+  const create = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  const renew = () => source.checkout(plan, "owner@example.test", original.customer_id,
+    "hosted", {}, { renewLicenseId: original.id });
+  for (status of ["active", "unpaid", "past_due"]) {
+    await db("licenses").where({ id: original.id }).update({ paid_through: 1, billing_status: status });
+    await assert.rejects(renew(), { status: 409, code: "renewal_not_allowed" });
+  }
+  await db("licenses").where({ id: original.id }).update({ billing_status: "unpaid" });
+  await assert.rejects(renew(), { code: "renewal_not_allowed" });
+  assert.ok(subscription.mock.callCount() > 0);
+  status = "canceled";
+  revoke = true;
+  await assert.rejects(renew(), { code: "renewal_not_allowed" });
+  assert.equal(create.mock.callCount(), 0);
+  await db("licenses").where({ id: original.id }).update({ revoked: 0, billing_status: status });
+  revoke = false;
+  await renew();
+  assert.equal(create.mock.callCount(), 1);
+});
+
+test("concurrent and repeated renewals reserve one payable session and reject stale duplicate payments", async (t) => {
+  const { id: compId, customerId } = await licenses.issueComplimentary(
+    {
+      email: "dup-renew@example.test",
+      productId: "product",
+      siteAllowance: 1,
+      expiresAt: Date.now() + 86400000,
+      requestId: randomUUID(),
+      confirm: true,
+    },
+    { type: "seller", id: "owner" },
+  );
+  await db("customers")
+    .where({ tenant_id: "primary", id: customerId })
+    .update({ stripe_id: "cus_dup" });
+  const before = await db("licenses").where({ id: compId }).first();
+  const source = new StripeBilling(db, config, primaryTenant);
+  t.mock.method(source.stripe.prices, "retrieve", async () => ({
+    active: true,
+    type: "recurring",
+    unit_amount: 1000,
+    recurring: { interval: "month", interval_count: 1 },
+  }));
+  const entered = deferred<void>(),
+    release = deferred<void>();
+  let sessionCount = 0;
+  let sessionStatus: "open" | "complete" | "expired" = "open";
+  let sessionMode: "subscription" | "payment" = "subscription";
+  let sessionPaymentStatus: "paid" | "unpaid" | "no_payment_required" = "paid";
+  let sessionAmountTotal = 1000;
+  let subStatus = "active";
+  let intentStatus = "processing";
+  let intentError: { message: string } | null = null;
+  let expireBehavior: "expire" | "fail_paid" = "expire";
+  const createdAttempts: string[] = [];
+  await db("tenants").where({ id: "primary" }).update({ allow_promotion_codes: 1 });
+  const create = t.mock.method(
+    source.stripe.checkout.sessions,
+    "create",
+    async (
+      params: {
+        allow_promotion_codes?: boolean;
+        subscription_data?: { metadata?: Record<string, string> };
+      },
+      opts?: { idempotencyKey?: string },
+    ) => {
+      sessionCount++;
+      assert.equal(params.allow_promotion_codes, false);
+      assert.match(opts?.idempotencyKey ?? "", /^double-entitle-renewal-primary-/);
+      const attemptId = params.subscription_data?.metadata?.renewal_attempt_id;
+      assert.ok(attemptId);
+      createdAttempts.push(attemptId);
+      if (sessionCount === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return {
+        id: `cs_renew_${sessionCount}`,
+        status: "open",
+        url: `https://checkout.stripe.test/cs_renew_${sessionCount}`,
+      };
+    },
+  );
+  const retrieve = t.mock.method(
+    source.stripe.checkout.sessions,
+    "retrieve",
+    async (id: string) => ({
+      id,
+      status: sessionStatus,
+      mode: sessionMode,
+      payment_status: sessionPaymentStatus,
+      amount_total: sessionAmountTotal,
+      subscription: sessionMode === "subscription" ? "sub_pending" : null,
+      payment_intent: sessionMode === "payment" ? "pi_pending" : null,
+      url: `https://checkout.stripe.test/${id}`,
+    }),
+  );
+  const expire = t.mock.method(
+    source.stripe.checkout.sessions,
+    "expire",
+    async (id: string) => {
+      if (expireBehavior === "fail_paid") {
+        sessionStatus = "complete";
+        sessionPaymentStatus = "paid";
+        throw new Error("Session already complete");
+      }
+      return { id, status: "expired" };
+    },
+  );
+  t.mock.method(source.stripe.subscriptions, "retrieve", async (id: string) => ({
+    id,
+    customer: "cus_dup",
+    status: subStatus,
+  }));
+  t.mock.method(source.stripe.paymentIntents, "retrieve", async (id: string) => ({
+    id,
+    livemode: false,
+    customer: "cus_dup",
+    status: intentStatus,
+    last_payment_error: intentError,
+  }));
+  const altPlan: Plan = {
+    ...plan,
+    id: "plan_alt",
+    name: "Alt Plan",
+    site_allowance: 3,
+    stripe_price_id: "price_alt",
+  };
+  await db("plans").insert(altPlan);
+  const renew = (targetPlan: Plan = plan) =>
+    source.checkout(targetPlan, "dup-renew@example.test", customerId, "hosted", {}, {
+      renewLicenseId: compId,
+    });
+
+  // Two concurrent requests: only one creates a Stripe Checkout session.
+  const first = renew();
+  await entered.promise;
+  await assert.rejects(renew(), { status: 409, code: "renewal_checkout_pending" });
+  release.resolve();
+  assert.deepEqual(await first, { url: "https://checkout.stripe.test/cs_renew_1" });
+  assert.equal(create.mock.callCount(), 1);
+
+  // Same-parameter retry while open reuses the existing session without expiring it.
+  assert.deepEqual(await renew(), { url: "https://checkout.stripe.test/cs_renew_1" });
+  assert.equal(create.mock.callCount(), 1);
+  assert.equal(retrieve.mock.callCount(), 1);
+  assert.equal(expire.mock.callCount(), 0);
+
+  // Changing plan while open expires the old session and opens one replacement session.
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_2" });
+  assert.equal(expire.mock.callCount(), 1);
+  assert.equal(create.mock.callCount(), 2);
+  assert.notEqual(createdAttempts[1], createdAttempts[0]);
+
+  // If expire fails because the buyer just paid concurrently, reject without opening a second session.
+  expireBehavior = "fail_paid";
+  await assert.rejects(renew(plan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(create.mock.callCount(), 2);
+  expireBehavior = "expire";
+
+  // Completed & paid session stays blocked pending reconciliation even if subscription status changes.
+  sessionStatus = "complete";
+  sessionPaymentStatus = "paid";
+  subStatus = "canceled";
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+
+  // Completed $0 no_payment_required one-time session unblocks renewal retry instead of stranding the buyer.
+  sessionMode = "payment";
+  sessionPaymentStatus = "no_payment_required";
+  sessionAmountTotal = 0;
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_3" });
+  assert.equal(create.mock.callCount(), 3);
+  sessionAmountTotal = 1000;
+
+  // Completed & unpaid subscription stays blocked while incomplete, then unblocks once incomplete_expired.
+  sessionMode = "subscription";
+  sessionPaymentStatus = "unpaid";
+  subStatus = "incomplete";
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  subStatus = "incomplete_expired";
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_4" });
+  assert.equal(create.mock.callCount(), 4);
+  assert.notEqual(createdAttempts[3], createdAttempts[2]);
+
+  // Completed & unpaid one-time session stays blocked while processing or without error, then unblocks on failure/cancel.
+  sessionMode = "payment";
+  intentStatus = "processing";
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  intentStatus = "requires_payment_method";
+  intentError = null;
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  intentError = { message: "bank declined" };
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_5" });
+  assert.equal(create.mock.callCount(), 5);
+  intentStatus = "canceled";
+  intentError = null;
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_6" });
+  assert.equal(create.mock.callCount(), 6);
+
+  // Once expired, a fresh session is created with a new idempotency key.
+  sessionMode = "subscription";
+  sessionStatus = "expired";
+  assert.deepEqual(await renew(altPlan), { url: "https://checkout.stripe.test/cs_renew_7" });
+  assert.equal(create.mock.callCount(), 7);
+
+  // Stale lease race: if another caller steals the lease while Request A stalls before or during
+  // sessions.create, Request A rejects and expires any orphaned Stripe session it created.
+  retrieve.mock.mockImplementationOnce(async (id: string) => {
+    await db("renewal_checkouts")
+      .where({ tenant_id: "primary", license_id: compId })
+      .update({ lease_owner: "other-lease", lease_until: Date.now() + 60000 });
+    return {
+      id,
+      status: "expired" as const,
+      mode: "subscription" as const,
+      payment_status: "unpaid" as const,
+      amount_total: 1000,
+      subscription: null,
+      payment_intent: null,
+      url: `https://checkout.stripe.test/${id}`,
+    };
+  });
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(create.mock.callCount(), 7);
+
+  // Stale caller changing plan during retrieve must NOT expire an open session owned by another lease.
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+  const expiresBeforeStaleOpen = expire.mock.callCount();
+  retrieve.mock.mockImplementationOnce(async (id: string) => {
+    await db("renewal_checkouts")
+      .where({ tenant_id: "primary", license_id: compId })
+      .update({ lease_owner: "other-open-lease", lease_until: Date.now() + 60000 });
+    return {
+      id,
+      status: "open" as const,
+      mode: "subscription" as const,
+      payment_status: "unpaid" as const,
+      amount_total: 1000,
+      subscription: null,
+      payment_intent: null,
+      url: `https://checkout.stripe.test/${id}`,
+    };
+  });
+  await assert.rejects(renew(plan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(expire.mock.callCount(), expiresBeforeStaleOpen);
+
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+  const expiresBeforeOrphan = expire.mock.callCount();
+  create.mock.mockImplementationOnce(async () => {
+    await db("renewal_checkouts")
+      .where({ tenant_id: "primary", license_id: compId })
+      .update({
+        attempt_id: randomUUID(),
+        lease_owner: "stolen-during-http",
+        lease_until: Date.now() + 60000,
+      });
+    return { id: "cs_orphaned", status: "open", url: "https://checkout.stripe.test/cs_orphaned" };
+  });
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(expire.mock.callCount(), expiresBeforeOrphan + 1);
+
+  // Case 1: another caller adopted the same idempotent attempt/session while Request A stalled.
+  // Request A rejects without expiring the winning caller's live session.
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+  const expiresBeforeAdopted = expire.mock.callCount();
+  create.mock.mockImplementationOnce(async () => {
+    await db("renewal_checkouts")
+      .where({ tenant_id: "primary", license_id: compId })
+      .update({
+        stripe_session_id: "cs_adopted",
+        lease_owner: "winner-same-attempt",
+        lease_until: Date.now() + 60000,
+      });
+    return { id: "cs_adopted", status: "open", url: "https://checkout.stripe.test/cs_adopted" };
+  });
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(expire.mock.callCount(), expiresBeforeAdopted);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId }).first())
+      .stripe_session_id,
+    "cs_adopted",
+  );
+
+  // Case 2: plain lease timeout with stripe_session_id still null persists the session ID before 409.
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ stripe_session_id: null, lease_owner: null, lease_until: 0 });
+  const expiresBeforeTimeout = expire.mock.callCount();
+  create.mock.mockImplementationOnce(async () => {
+    await db("renewal_checkouts")
+      .where({ tenant_id: "primary", license_id: compId })
+      .update({ lease_until: Date.now() - 1000 });
+    return { id: "cs_timed_out", status: "open", url: "https://checkout.stripe.test/cs_timed_out" };
+  });
+  await assert.rejects(renew(altPlan), { status: 409, code: "renewal_checkout_pending" });
+  assert.equal(expire.mock.callCount(), expiresBeforeTimeout);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId }).first())
+      .stripe_session_id,
+    "cs_timed_out",
+  );
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+
+  // Unreturned session (null stripe_session_id) rejects changed-plan retries within 24h,
+  // allows replacement once past Stripe's 24h idempotency window, preserves row on transient 5xx,
+  // and deletes row on deterministic 4xx errors.
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ stripe_session_id: null, updated_at: Date.now() });
+  await assert.rejects(renew(plan), { status: 409, code: "renewal_checkout_pending" });
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ updated_at: Date.now() - 25 * 3600000 });
+  assert.deepEqual(await renew(plan), { url: "https://checkout.stripe.test/cs_renew_8" });
+  assert.equal(create.mock.callCount(), 11);
+
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ stripe_session_id: null });
+  const transientErr = new Stripe.errors.StripeAPIError({
+    message: "Stripe unavailable",
+    type: "api_error",
+    statusCode: 500,
+  });
+  create.mock.mockImplementationOnce(async () => {
+    throw transientErr;
+  });
+  await assert.rejects(renew(plan), (err: unknown) => err === transientErr);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    1,
+  );
+  const invalidErr = new Stripe.errors.StripeInvalidRequestError({
+    message: "Invalid request",
+    type: "invalid_request_error",
+    statusCode: 400,
+  });
+  create.mock.mockImplementationOnce(async () => {
+    throw invalidErr;
+  });
+  await assert.rejects(renew(plan), (err: unknown) => err === invalidErr);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  // Dead subscription/one-time snapshots and expired subscription webhooks clear only their own reservation.
+  assert.deepEqual(await renew(), { url: "https://checkout.stripe.test/cs_renew_9" });
+  const activeAttempt = createdAttempts.at(-1)!;
+  let current = snapshot({
+    subscriptionId: "sub_dead_old",
+    customerId: "cus_dup",
+    email: "dup-renew@example.test",
+    billingStatus: "incomplete_expired",
+    renewLicenseId: compId,
+    renewalAttemptId: "wrong-attempt",
+    grants: [],
+  });
+  const billing = new Billing(db, licenses, { snapshot: async () => current });
+  await billing.reconcile("sub_dead_old");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    1,
+  );
+  current.renewalAttemptId = undefined;
+  await billing.reconcile("sub_dead_old");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    1,
+  );
+  current.renewalAttemptId = activeAttempt;
+  await billing.reconcile("sub_dead_old");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  // One-time async payment failure and $0 no_payment_required completions clear their reservation in reconcile.
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("one-time-fail"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_async_fail",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  const snapshotSource = new StripeBilling(
+    db,
+    loadConfig({
+      DEPLOYMENT_MODE: "hosted",
+      APP_SECRET: secret,
+      OPERATOR_TOKEN: "review-operator-token".repeat(3),
+      STRIPE_SECRET_KEY: "sk_test_review",
+      STRIPE_WEBHOOK_SECRET: "whsec_review",
+      LOCAL_BILLING: "false",
+    }),
+    primaryTenant,
+  );
+  t.mock.method(snapshotSource.stripe.checkout.sessions, "retrieve", async (id: string) => ({
+    id,
+    mode: "payment",
+    status: id === "cs_sub_expired_reconcile" ? "expired" : "complete",
+    payment_status: id === "cs_zero_total" ? "no_payment_required" : "unpaid",
+    payment_intent: id === "cs_async_fail" ? "pi_async_fail" : null,
+    customer: "cus_dup",
+    livemode: false,
+    amount_total: id === "cs_zero_total" ? 0 : 1000,
+    currency: "usd",
+    metadata: { renew_license_id: compId },
+  }));
+  t.mock.method(snapshotSource.stripe.customers, "retrieve", async () => ({
+    id: "cus_dup",
+    email: "dup-renew@example.test",
+    deleted: false,
+  }));
+  t.mock.method(snapshotSource.stripe.paymentIntents, "retrieve", async () => ({
+    id: "pi_async_fail",
+    livemode: false,
+    customer: "cus_dup",
+    status: "requires_payment_method",
+    last_payment_error: { message: "bank failed" },
+  }));
+  const failedOneTime = await snapshotSource.snapshot("one_time:cs_async_fail");
+  assert.equal(failedOneTime.oneTimeSession?.failed, true);
+  current = failedOneTime;
+  await billing.reconcile("one_time:cs_async_fail");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("zero-total"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_zero_total",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  current = await snapshotSource.snapshot("one_time:cs_zero_total");
+  await billing.reconcile("one_time:cs_zero_total");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  // subscriptionIds() sweeps abandoned >25h null-session rows and expired sessions.
+  t.mock.method(snapshotSource.stripe.subscriptions, "list", async function* () {});
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("stale-null"),
+    attempt_id: randomUUID(),
+    stripe_session_id: null,
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now() - 26 * 3600000,
+  });
+  await snapshotSource.subscriptionIds();
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("expired-sweep"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_sub_expired_reconcile",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  await snapshotSource.subscriptionIds();
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  // Abandoned subscription Checkout session expired webhook defers while leased, then clears once unleased.
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("sub-expired"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_sub_abandoned",
+    lease_owner: "in-flight",
+    lease_until: Date.now() + 60000,
+    updated_at: Date.now(),
+  });
+  await billing.receive({
+    id: "evt_sub_checkout_expired",
+    type: "checkout.session.expired",
+    data: { object: { id: "cs_sub_abandoned", customer: "cus_dup" } },
+  });
+  await billing.run(async () => null);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    1,
+  );
+  assert.equal(
+    (await db("billing_events").where({ id: "evt_sub_checkout_expired" }).first()).processed_at,
+    null,
+  );
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+  await db("work").where({ tenant_id: "primary" }).update({ available_at: 0 });
+  await billing.run(async () => null);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+
+  // Payment-mode checkout.session.expired webhook also defers while leased and cleans up on retry.
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("pay-expired"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_pay_abandoned",
+    lease_owner: "in-flight-pay",
+    lease_until: Date.now() + 60000,
+    updated_at: Date.now(),
+  });
+  current = snapshot({
+    subscriptionId: "one_time:cs_pay_abandoned",
+    oneTimePaymentId: "cs_pay_abandoned",
+    oneTimeSession: {
+      sessionId: "cs_pay_abandoned",
+      sessionStatus: "expired",
+      paymentStatus: "unpaid",
+      amountTotal: 1000,
+      currency: "usd",
+      customerId: "cus_dup",
+      accountId: "acct_primary",
+      livemode: false,
+      intentId: null,
+      orderId: null,
+      priceId: null,
+      referenceId: null,
+      unitAmount: null,
+      quantity: null,
+      failed: false,
+    },
+    customerId: "cus_dup",
+    email: "dup-renew@example.test",
+    billingStatus: "lifetime",
+    renewLicenseId: compId,
+    grants: [],
+  });
+  // Direct reconcile outside the worker queue surfaces a retryable 409 while leased.
+  await assert.rejects(billing.reconcile("one_time:cs_pay_abandoned"), {
+    status: 409,
+    code: "renewal_checkout_pending",
+  });
+  await billing.receive({
+    id: "evt_pay_checkout_expired",
+    type: "checkout.session.expired",
+    data: { object: { id: "cs_pay_abandoned", customer: "cus_dup" } },
+  });
+  await billing.run(async () => "one_time:cs_pay_abandoned");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    1,
+  );
+  assert.equal(
+    (await db("billing_events").where({ id: "evt_pay_checkout_expired" }).first()).processed_at,
+    null,
+  );
+  await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: compId })
+    .update({ lease_owner: null, lease_until: 0 });
+  await db("work").where({ tenant_id: "primary" }).update({ available_at: 0 });
+  await billing.run(async () => "one_time:cs_pay_abandoned");
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+  assert.notEqual(
+    (await db("billing_events").where({ id: "evt_pay_checkout_expired" }).first()).processed_at,
+    null,
+  );
+
+  // Reconciliation: first paid renewal converts the license in place and clears the reservation.
+  // A stale second paid renewal targeting the same license must fail closed without minting a second key.
+  const now = Date.now();
+  current = snapshot({
+    subscriptionId: "sub_renew_1",
+    customerId: "cus_dup",
+    email: "dup-renew@example.test",
+    renewLicenseId: compId,
+    grants: [{ ...snapshot().grants[0]!, id: "g_r1", invoiceId: "in_r1", periodStart: now, periodEnd: now + 86400000 }],
+  });
+  await billing.reconcile("sub_renew_1");
+  const updated = await db("licenses").where({ id: compId }).first();
+  assert.equal(updated.subscription_id, "sub_renew_1");
+  assert.equal(updated.key_hash, before.key_hash);
+  assert.equal((await db("licenses")).length, 1);
+
+  const dupAttempt = randomUUID();
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: compId,
+    request_hash: hash("dup-refunded"),
+    attempt_id: dupAttempt,
+    stripe_session_id: "cs_dup_refunded",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: now,
+  });
+  current = snapshot({
+    subscriptionId: "sub_renew_2",
+    customerId: "cus_dup",
+    email: "dup-renew@example.test",
+    renewLicenseId: compId,
+    renewalAttemptId: dupAttempt,
+    grants: [{ ...snapshot().grants[0]!, id: "g_r2", invoiceId: "in_r2", periodStart: now, periodEnd: now + 86400000 }],
+  });
+  await assert.rejects(billing.reconcile("sub_renew_2"), {
+    status: 409,
+    code: "renewal_conflict",
+  });
+  assert.equal((await db("licenses")).length, 1);
+  assert.equal((await db("emails").where({ kind: "license_key" })).length, 1);
+
+  // Once the duplicate subscription is fully refunded, reconciliation resolves cleanly and clears its reservation.
+  current.fullyRefunded = true;
+  await billing.reconcile("sub_renew_2");
+  assert.equal((await db("licenses")).length, 1);
+  assert.equal(
+    (await db("renewal_checkouts").where({ tenant_id: "primary", license_id: compId })).length,
+    0,
+  );
+});
+
+test("affiliate reconciliation enforces recurring rules, paused affiliates, and superseded refund clawbacks", async (t) => {
+  const affiliates = new Affiliates(db, "primary");
+  const once = await affiliates.createAffiliate({
+    name: "Once", email: "once@example.test", commissionType: "percent", commissionValue: 2000, recurring: false,
+  });
+  const onceCode = await affiliates.createCode({ affiliateId: once.id, code: "ONCE20", productId: "product" });
+  const rec = await affiliates.createAffiliate({
+    name: "Rec", email: "rec@example.test", commissionType: "percent", commissionValue: 1000, recurring: true,
+  });
+  await affiliates.createCode({ affiliateId: rec.id, code: "REC10", productId: "product" });
+
+  // Non-recurring affiliate: even when Stripe returns invoices newest-first, only the first paid invoice accrues.
+  const now = Date.now();
+  const baseGrant = snapshot().grants[0]!;
+  let current: BillingSnapshot = snapshot({
+    subscriptionId: "sub_once",
+    customerId: "cus_once",
+    email: "once-buyer@example.test",
+    affiliateCode: "ONCE20",
+    grants: [
+      { ...baseGrant, id: "g_2", invoiceId: "in_2", periodStart: now, periodEnd: now + 60000, paidAt: now },
+      { ...baseGrant, id: "g_1", invoiceId: "in_1", periodStart: now - 60000, periodEnd: now, paidAt: now - 60000 },
+    ],
+    invoices: [
+      { invoiceId: "in_2", currency: "usd", paidMinor: 5000, refundedMinor: 0 },
+      { invoiceId: "in_1", currency: "usd", paidMinor: 10000, refundedMinor: 0 },
+    ],
+  });
+  const billing = new Billing(db, licenses, { snapshot: async () => current });
+  await billing.reconcile("sub_once");
+  let onceCommissions = await affiliates.listCommissions({ affiliateId: once.id });
+  assert.equal(onceCommissions.length, 1);
+  assert.equal(onceCommissions[0]!.order_reference, "in_1");
+  assert.equal(onceCommissions[0]!.commission_minor, 2000);
+
+  // Superseded subscription: partial refund reduces commission, full refund reverses it even under tenant hold and paused affiliate.
+  const onceLicense = await db("licenses").where({ subscription_id: "sub_once" }).first();
+  await db("licenses").where({ id: onceLicense.id }).update({ billing_status: "canceled" });
+  current = snapshot({
+    subscriptionId: "sub_replacement",
+    customerId: "cus_once",
+    email: "once-buyer@example.test",
+    renewLicenseId: onceLicense.id,
+    grants: [{ ...baseGrant, id: "g_rep", invoiceId: "in_rep", periodStart: now, periodEnd: now + 120000, paidAt: now + 1 }],
+    invoices: [{ invoiceId: "in_rep", currency: "usd", paidMinor: 5000, refundedMinor: 0 }],
+  });
+  await billing.reconcile("sub_replacement");
+  await affiliates.updateAffiliate(once.id, { status: "paused" });
+  await db("tenants").where({ id: "primary" }).update({ suspended: 1 });
+  current = snapshot({
+    subscriptionId: "sub_once",
+    customerId: "cus_once",
+    email: "once-buyer@example.test",
+    billingStatus: "canceled",
+    affiliateCode: "ONCE20",
+    grants: [{ ...baseGrant, id: "g_1", invoiceId: "in_1", periodStart: now - 60000, periodEnd: now + 200000, paidAt: now - 60000 }],
+    invoices: [{ invoiceId: "in_1", currency: "usd", paidMinor: 10000, refundedMinor: 2500 }],
+  });
+  await billing.reconcile("sub_once");
+  onceCommissions = await affiliates.listCommissions({ affiliateId: once.id });
+  assert.equal(onceCommissions[0]!.commission_minor, 1500);
+  assert.equal(onceCommissions[0]!.status, "pending");
+  current.invoices![0]!.refundedMinor = 10000;
+  current.fullyRefunded = true;
+  await billing.reconcile("sub_once");
+  onceCommissions = await affiliates.listCommissions({ affiliateId: once.id });
+  assert.equal(onceCommissions[0]!.status, "reversed");
+
+  // Recurring affiliate accrues renewals while active, and pausing never blocks buyer license renewals.
+  await db("tenants").where({ id: "primary" }).update({ suspended: 0 });
+  current = snapshot({
+    subscriptionId: "sub_rec",
+    customerId: "cus_rec",
+    email: "rec-buyer@example.test",
+    affiliateCode: "REC10",
+    grants: [{ ...baseGrant, id: "gr_1", invoiceId: "inr_1", periodStart: now - 1000, periodEnd: now + 50000, paidAt: now - 1000 }],
+    invoices: [{ invoiceId: "inr_1", currency: "usd", paidMinor: 4000, refundedMinor: 0 }],
+  });
+  await billing.reconcile("sub_rec");
+  current.grants.push({ ...baseGrant, id: "gr_2", invoiceId: "inr_2", periodStart: now + 50000, periodEnd: now + 100000, paidAt: now });
+  current.invoices!.push({ invoiceId: "inr_2", currency: "usd", paidMinor: 4000, refundedMinor: 0 });
+  await billing.reconcile("sub_rec");
+  assert.equal((await affiliates.listCommissions({ affiliateId: rec.id })).length, 2);
+  await affiliates.updateAffiliate(rec.id, { status: "paused" });
+  current.grants.push({ ...baseGrant, id: "gr_3", invoiceId: "inr_3", periodStart: now + 100000, periodEnd: now + 150000, paidAt: now + 1 });
+  current.invoices!.push({ invoiceId: "inr_3", currency: "usd", paidMinor: 4000, refundedMinor: 0 });
+  await billing.reconcile("sub_rec");
+  assert.equal((await affiliates.listCommissions({ affiliateId: rec.id })).length, 2);
+  assert.equal(Number((await db("licenses").where({ subscription_id: "sub_rec" }).first()).paid_through), now + 150000);
+
+  // Non-recurring attribution is independent of webhook timing AND grant availability:
+  // even if the initial disputed invoice has no recognized grant while a later renewal does,
+  // invoice.paidAt preserves chronology so the renewal never earns the one-time commission.
+  await affiliates.updateAffiliate(once.id, { status: "active" });
+  current = snapshot({
+    subscriptionId: "sub_once_delayed",
+    customerId: "cus_once_delayed",
+    email: "once-delayed@example.test",
+    affiliateCode: "ONCE20",
+    grants: [
+      { ...baseGrant, id: "gd_2", invoiceId: "ind_2", periodStart: now, periodEnd: now + 60000, paidAt: now },
+    ],
+    invoices: [
+      { invoiceId: "ind_2", currency: "usd", paidMinor: 5000, refundedMinor: 0, paidAt: now },
+      { invoiceId: "ind_1", currency: "usd", paidMinor: 10000, refundedMinor: 0, paidAt: now - 60000, disputed: true },
+    ],
+  });
+  await billing.reconcile("sub_once_delayed");
+  const delayedLicense = await db("licenses").where({ subscription_id: "sub_once_delayed" }).first();
+  assert.equal(
+    (await db("affiliate_commissions").where({ license_id: delayedLicense.id })).length,
+    0,
+  );
+  current.invoices![1]!.disputed = false;
+  await billing.reconcile("sub_once_delayed");
+  const delayedCommissions = await db("affiliate_commissions").where({ license_id: delayedLicense.id });
+  assert.equal(delayedCommissions.length, 1);
+  assert.equal(delayedCommissions[0]!.order_reference, "ind_1");
+  assert.equal(delayedCommissions[0]!.commission_minor, 2000);
+
+  // Deactivating an affiliate code during checkout lookups aborts session creation.
+  await affiliates.updateAffiliate(once.id, { status: "active" });
+  await db("customers").insert({
+    tenant_id: "primary", id: "aff_buyer", email: "aff-buyer@example.test", stripe_id: "cus_aff_buyer",
+  });
+  const source = new StripeBilling(db, config, primaryTenant);
+  t.mock.method(source.stripe.prices, "retrieve", async () => {
+    await affiliates.setCodeActive(onceCode.id, false);
+    return { active: true, type: "recurring", unit_amount: 1000, recurring: { interval: "year", interval_count: 1 } };
+  });
+  const create = t.mock.method(source.stripe.checkout.sessions, "create", async () => ({
+    url: "https://checkout.stripe.test/session",
+  }));
+  await assert.rejects(
+    source.checkout(plan, "aff-buyer@example.test", "aff_buyer", "hosted", {}, { affiliateCode: "ONCE20" }),
+    { status: 404, code: "affiliate_code_not_found" },
+  );
+  assert.equal(create.mock.callCount(), 0);
+});
+
+test("winning a dispute restores pending, matured, and paid affiliate commissions while keeping full refunds reversed", async () => {
+  let clock = Date.now();
+  const clockedLicenses = new Licenses(db, secret, [], primaryTenant, () => clock);
+  const affiliates = new Affiliates(db, "primary", () => clock);
+  const partner = await affiliates.createAffiliate({
+    name: "Win Partner",
+    email: "win-partner@example.test",
+    commissionType: "percent",
+    commissionValue: 2000,
+    recurring: true,
+    holdDays: 14,
+  });
+  await affiliates.createCode({ affiliateId: partner.id, code: "WIN20", productId: "product" });
+  const baseGrant = snapshot().grants[0]!;
+  let current = snapshot({
+    subscriptionId: "sub_win",
+    customerId: "cus_win",
+    email: "win-buyer@example.test",
+    affiliateCode: "WIN20",
+    grants: [
+      { ...baseGrant, id: "gw_1", invoiceId: "inw_1", periodStart: clock - 2000, periodEnd: clock + 60000, paidAt: clock - 2000 },
+      { ...baseGrant, id: "gw_2", invoiceId: "inw_2", periodStart: clock - 1000, periodEnd: clock + 120000, paidAt: clock - 1000 },
+      { ...baseGrant, id: "gw_3", invoiceId: "inw_3", periodStart: clock, periodEnd: clock + 180000, paidAt: clock },
+    ],
+    invoices: [
+      { invoiceId: "inw_1", currency: "usd", paidMinor: 10000, refundedMinor: 0 },
+      { invoiceId: "inw_2", currency: "usd", paidMinor: 10000, refundedMinor: 0 },
+      { invoiceId: "inw_3", currency: "usd", paidMinor: 10000, refundedMinor: 0 },
+      { invoiceId: "inw_extra", currency: "usd", paidMinor: 5000, refundedMinor: 0 },
+    ],
+  });
+  const billing = new Billing(db, clockedLicenses, { snapshot: async () => current });
+  await billing.reconcile("sub_win");
+  current.invoices!.pop();
+  const byRef = async () =>
+    new Map((await affiliates.listCommissions({ affiliateId: partner.id })).map((c) => [c.order_reference, c]));
+
+  // Mark inw_1 paid after maturity.
+  const initial = await byRef();
+  await db("affiliate_commissions").where({ id: initial.get("inw_1")!.id }).update({ available_at: clock - 1 });
+  await affiliates.markPaid(initial.get("inw_1")!.id);
+
+  // Open disputes on inw_1 (paid) and inw_2 (pending), plus full refund on inw_3.
+  current.suspended = true;
+  current.invoices![0]!.disputed = true;
+  current.invoices![1]!.disputed = true;
+  current.invoices![2]!.refundedMinor = 10000;
+  await billing.reconcile("sub_win");
+  let state = await byRef();
+  assert.equal(state.get("inw_1")!.status, "reversed");
+  assert.equal(state.get("inw_2")!.status, "reversed");
+  assert.equal(state.get("inw_3")!.status, "reversed");
+
+  // Win both disputes: inw_1 restores to paid; inw_2 restores to pending (not yet matured) with partial refund deducted; inw_3 stays reversed.
+  current.suspended = false;
+  current.invoices![0]!.disputed = false;
+  current.invoices![1]!.disputed = false;
+  current.invoices![1]!.refundedMinor = 2500;
+  await billing.reconcile("sub_win");
+  await billing.reconcile("sub_win");
+  state = await byRef();
+  assert.equal(state.get("inw_1")!.status, "paid");
+  assert.equal(state.get("inw_1")!.reversed_at, null);
+  assert.equal(state.get("inw_1")!.commission_minor, 2000);
+  assert.equal(state.get("inw_2")!.status, "pending");
+  assert.equal(state.get("inw_2")!.reversed_at, null);
+  assert.equal(state.get("inw_2")!.commission_minor, 1500);
+  assert.equal(state.get("inw_3")!.status, "reversed");
+
+  // Another dispute on inw_2 then won after maturity restores directly to approved.
+  current.invoices![1]!.disputed = true;
+  await billing.reconcile("sub_win");
+  assert.equal((await byRef()).get("inw_2")!.status, "reversed");
+  clock += 15 * 86400000;
+  current.invoices![1]!.disputed = false;
+  current.invoices![1]!.refundedMinor = 0;
+  await billing.reconcile("sub_win");
+  state = await byRef();
+  assert.equal(state.get("inw_2")!.status, "approved");
+  assert.equal(state.get("inw_2")!.reversed_at, null);
 });
 
 test("Stripe checkout session creation never blocks unrelated database reads", async (t) => {

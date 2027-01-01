@@ -10,13 +10,16 @@ import { z } from "zod";
 import { activationKind, validateFramework, validateFrameworkConfig } from "./frameworks.ts";
 export const LIFETIME_PAID_THROUGH = 253402300799000;
 
-const renewableBillingStatuses = ["canceled", "incomplete_expired", "unpaid"];
+const renewableBillingStatuses = ["canceled", "incomplete_expired"];
+export function subscriptionCanRenew(status: string) {
+  return renewableBillingStatuses.includes(status);
+}
 export function licenseCanRenew(license: License, now: number, reconciling = false) {
   return !license.revoked && !license.refund_revoked && !license.suspended &&
     license.billing_status !== "lifetime" &&
     (license.provenance === "complimentary" ||
-      (reconciling && !license.subscription_id) ||
-      renewableBillingStatuses.includes(license.billing_status) ||
+      (reconciling && (!license.subscription_id || license.billing_status === "unpaid")) ||
+      subscriptionCanRenew(license.billing_status) ||
       entitlementEnd(license) <= now);
 }
 
@@ -49,16 +52,41 @@ export function installationExempt(site: string, kind: "site" | "device", suffix
   }
 }
 
+export interface BillingGrantSummary {
+  plan_id: string;
+  price_id: string | null;
+  invoice_id: string;
+}
+
 type GrantPlan = Pick<Plan, "id" | "name" | "site_allowance"> & {
   license_id: string;
+  period_start: number;
+  price_id: string | null;
+  invoice_id: string;
+  priority: number;
+  billing_rank: number;
 };
 
 // Keep the largest overlapping paid allowance. In a gap, choose the latest
 // plan that has begun, even if the stored projection includes a future plan.
+// Rank future grants last, keeping a row for a prepaid license that has
+// never started. Licenses without grants (for example bundles) are distinct.
 const grantPriority = `
+  CASE WHEN grants.period_start <= ? THEN 1 ELSE 0 END DESC,
   CASE WHEN grants.period_end > ? THEN 1 ELSE 0 END DESC,
   CASE WHEN grants.period_end > ? THEN plans.site_allowance ELSE 0 END DESC,
   grants.period_start DESC, grants.paid_at DESC, grants.id DESC`;
+
+// Separately rank grants for recurring revenue so an overlapping superseded
+// higher-seat subscription never overrides the active subscription's price.
+const billingPriority = `
+  CASE
+    WHEN grants.subscription_id IS NOT NULL AND grants.subscription_id = licenses.subscription_id THEN 0
+    WHEN grants.subscription_id IS NULL THEN 1
+    ELSE 2
+  END ASC,
+  CASE WHEN grants.period_start <= ? AND grants.period_end > ? THEN 0 ELSE 1 END ASC,
+  grants.paid_at DESC, grants.period_start DESC, grants.id DESC`;
 
 export async function effectiveLicenses<T extends License>(
   licenses: readonly T[],
@@ -70,8 +98,9 @@ export async function effectiveLicenses<T extends License>(
     .filter((license) => license.provenance !== "complimentary")
     .map((license) => license.id);
   const plansByLicense = new Map<string, GrantPlan>();
+  const billingByLicense = new Map<string, BillingGrantSummary>();
   // Bound the parameter count for large dashboards and return only the
-  // winning plan per license, regardless of the number of past renewals.
+  // winning entitlement and billing grants per license in one query per batch.
   const batchSize = 501; // One full seller page plus its cursor lookahead.
   for (let offset = 0; offset < ids.length; offset += batchSize) {
     const batch = ids.slice(offset, offset + batchSize);
@@ -82,38 +111,64 @@ export async function effectiveLicenses<T extends License>(
           "grants.tenant_id",
         );
       })
+      .join("licenses", function () {
+        this.on("licenses.id", "grants.license_id").andOn(
+          "licenses.tenant_id",
+          "grants.tenant_id",
+        );
+      })
       .where("grants.tenant_id", tenantId)
       .whereIn("grants.license_id", batch)
-      .andWhere("grants.period_start", "<=", now)
       .whereRaw("?? > ??", ["grants.period_end", "grants.period_start"])
-      .select<GrantPlan[]>(
+      .select(
         "grants.license_id",
+        "grants.period_start",
+        "grants.price_id",
+        "grants.invoice_id",
         "plans.id",
         "plans.name",
         "plans.site_allowance",
+        tx.raw(
+          `ROW_NUMBER() OVER (PARTITION BY grants.license_id ORDER BY ${grantPriority}) AS priority`,
+          [now, now, now],
+        ),
+        tx.raw(
+          `ROW_NUMBER() OVER (PARTITION BY grants.license_id ORDER BY ${billingPriority}) AS billing_rank`,
+          [now, now],
+        ),
       );
-    let winners: GrantPlan[];
-    if (batch.length === 1) {
-      winners = await grants.orderByRaw(grantPriority, [now, now]).limit(1);
-    } else {
-      const rank = tx.raw(
-        `ROW_NUMBER() OVER (PARTITION BY grants.license_id ORDER BY ${grantPriority}) AS priority`,
-        [now, now],
-      );
-      winners = await tx
-        .from(grants.select(rank).as("ranked"))
-        .where("priority", 1)
-        .select<GrantPlan[]>("*");
+    const winners = await tx
+      .from(grants.as("ranked"))
+      .where("priority", 1)
+      .orWhere("billing_rank", 1)
+      .select<GrantPlan[]>("*");
+    for (const row of winners) {
+      if (Number(row.priority) === 1) plansByLicense.set(row.license_id, row);
+      if (Number(row.billing_rank) === 1)
+        billingByLicense.set(row.license_id, {
+          plan_id: row.id,
+          price_id: row.price_id,
+          invoice_id: row.invoice_id,
+        });
     }
-    for (const plan of winners) plansByLicense.set(plan.license_id, plan);
   }
   return licenses.map((license) => {
     const plan = plansByLicense.get(license.id);
+    const billingGrant = billingByLicense.get(license.id);
+    if (plan && Number(plan.period_start) > now)
+      return {
+        license: { ...license, paid_through: 0 },
+        planName: undefined,
+        priceId: undefined,
+        billingGrant: undefined,
+      };
     return {
       license: plan
         ? { ...license, plan_id: plan.id, site_allowance: plan.site_allowance }
         : license,
       planName: plan?.name,
+      priceId: plan?.price_id ?? undefined,
+      billingGrant,
     };
   });
 }

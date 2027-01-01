@@ -138,6 +138,8 @@ a plan and `&renew=LICENSE_ID` to target a specific buyer license. The full
 link has the form `/t/WORKSPACE?promo=CODE&plan=PLAN_ID&renew=LICENSE_ID`. The
 buyer signs in to renew. Paid checkout requires a positive amount due after the
 discount. Issue a complimentary license for free access.
+For hosted lifetime plans with an application fee, buyers enter codes on the
+storefront before payment. The fee uses the discounted plan price.
 
 ### Sell a bundle
 
@@ -231,11 +233,14 @@ other licenses. Restoration does not extend expiration. Key replacement revokes
 old keys and activation tokens and queues a replacement email.
 
 Pilot customers start paid checkout themselves. A signed-in buyer can convert an
-eligible complimentary license to paid or renew an eligible canceled, expired,
-or unpaid license in place. They choose a plan for the same product. Checkout
+eligible complimentary license to paid or renew an eligible canceled or expired
+license in place. They choose a plan for the same product. Checkout
 uses `renewLicenseId` to identify the existing license, and payment confirmation
 preserves its key and active installations. Revoked, suspended, and lifetime
 licenses are ineligible for this renewal flow.
+For an unpaid subscription, use Manage billing to resolve the outstanding
+invoice. A subscription set to cancel at period end keeps its paid access
+until then and no longer counts toward projected recurring revenue.
 
 ### Diagnose an existing license
 
@@ -272,8 +277,10 @@ and the customer can activate it again with their key.
 
 Buyers manage subscriptions in the merchant's Stripe Customer Portal. A key
 replacement, installation deactivation or account closure request does not
-cancel recurring payments. Full refunds revoke future downloads; partial refunds
-leave entitlement unchanged. Open/lost disputes suspend downloads pending
+cancel recurring payments. Full refunds revoke future downloads. If a buyer
+has already renewed on a new subscription, refunding the old invoice removes
+only the time and seats that invoice covered. Partial refunds leave entitlement
+unchanged. Open/lost disputes suspend downloads pending
 canonical reconciliation.
 
 ## Protect the seller account

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { access, mkdir, readdir, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { coverageFailures, type CoverageSummary } from "./coverage-gate.ts";
+import { testConcurrency } from "./run-tests.ts";
 
 const root = process.cwd();
 const scratch = "/Volumes/Scratch/entitle";
@@ -65,7 +66,7 @@ const result = spawnSync(
     `--test-reporter-destination=${report}`,
     `--test-reporter-destination=${json}`,
     "--test",
-    "--test-concurrency=1",
+    `--test-concurrency=${testConcurrency(process.env)}`,
     ...tests,
   ],
   {

@@ -226,10 +226,15 @@ Paid checkout requires a positive amount due after discounts. A code that
 reduces the amount due to zero is rejected. Share a buyer link such as
 `/t/:tenant?promo=CODE&plan=PLAN_ID&renew=LICENSE_ID`. Include `plan` to preselect
 a plan and `renew` when the link targets a specific license.
+For hosted lifetime purchases with an application fee, submit the code with
+the checkout request. The fee is fixed when the session opens, so buyers
+cannot enter another code on the payment page.
 
 `renewLicenseId` is a UUID and requires the license holder's buyer session.
-Select a plan for the same product and an eligible expired, canceled, unpaid,
-or complimentary license. Revoked, suspended, and lifetime licenses are
+Select a plan for the same product and an eligible expired, canceled,
+or complimentary license. A linked subscription must be `canceled` or
+`incomplete_expired` at Stripe. Use the billing portal for unpaid invoices.
+Revoked, suspended, and lifetime licenses are
 ineligible. After payment is confirmed, reconciliation renews the license or
 converts it from complimentary to paid while keeping its key and active
 installations.
@@ -259,9 +264,12 @@ inclusive `min` and `max` counts. Include the exact distinct product IDs
 being purchased for both `choose` and `all` offers.
 
 Send the displayed offer revision and a buyer-generated UUID for `requestId`.
-Retry an uncertain request with the same ID and inputs. A stale offer requires
-refreshing its rules and reviewing the selection again. A closed checkout
-requires a new request ID. The response follows the ordinary hosted or Elements
+Retry an uncertain request or `409 bundle_checkout_pending` with the same ID
+and inputs, even if the buyer has closed the payment form. After
+`bundle_checkout_expired`, start a new attempt with a fresh ID. After
+`bundle_checkout_complete`, check the buyer's licenses and use a fresh ID
+only for a separate purchase. A stale offer requires refreshing its rules
+and reviewing the selection again. The response follows the ordinary hosted or Elements
 checkout format. After payment, each product receives a separate lifetime license.
 
 ## Tenant seller API
@@ -348,6 +356,10 @@ the next page. `GET /licenses/export` accepts the same filters and a `format` of
 `csv` or `json`. An interactive seller session or a key with `data:export` can
 download the export.
 
+Seller license records report `revoked` for either a manual revocation
+(`manual_revoked`) or a refund (`refund_revoked`). Restoring a license only
+clears the manual revocation.
+
 `PATCH /licenses/:id` requires at least one of `internalNote` (up to 2,000
 characters, or `null` to clear), `expiresAt` (positive Unix milliseconds), or
 `siteAllowance` (1–100,000). Paid licenses accept note changes. Send expiration
@@ -357,6 +369,9 @@ and seat changes for complimentary licenses.
 currency for active and trialing auto-renewing subscriptions. It also reports
 canceled licenses pending expiry, expired and soon-expiring licenses, lifetime
 and active complimentary licenses, and per-product installation and seat counts.
+When a subscription is set to end after its current period, the license has
+`billing_status: "canceling"`. The canceled filter includes these licenses.
+Paid access continues through the end of the period.
 
 ### Complimentary issuance
 
@@ -556,9 +571,7 @@ and security receipts remain retained. See the operator guide before erasure.
 Encrypted publisher transfers are core, not Pro. See [portability](portability.md)
 for `POST /exports` creation, `GET /exports` recovery metadata, ciphertext downloads,
 `DELETE /exports/:id` cleanup, expiration and fresh standalone import. Recovery metadata
-contains only the authenticated workspace's export IDs, statuses, expiry times and blob IDs. Cookie-authenticated ciphertext GETs require `X-CSRF-Token` but do not
-require an Origin header; mutations retain both Origin and CSRF checks. Scoped
-`data:export` API keys authorize export operations without an interactive proof.
+contains only the authenticated workspace's export IDs, statuses, expiry times and blob IDs. Interactive workspace transfers require the `owner` role; cookie-authenticated ciphertext GETs require `X-CSRF-Token` without an Origin header, and mutations retain both Origin and CSRF checks. Scoped `data:export` API keys authorize transfers only when the workspace has no offline signing key; workspaces with an offline signing key require an interactive owner session with fresh `tenant_transfer` proof.
 
 Completed customer closures retain minimal, mode-scoped attribution receipts.
 Matching late provider events are stored without their full payload and do not

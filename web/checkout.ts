@@ -91,6 +91,7 @@ export interface CheckoutState {
   amount: string;
   currency: string;
   error: string;
+  expired: boolean;
   canConfirm: boolean;
 }
 export const emptyCheckoutState: CheckoutState = {
@@ -98,6 +99,7 @@ export const emptyCheckoutState: CheckoutState = {
   amount: "",
   currency: "",
   error: "",
+  expired: false,
   canConfirm: false,
 };
 
@@ -135,6 +137,7 @@ export class CheckoutController {
       this.update({
         phase: "error",
         error: "This checkout session expired. Start again to continue.",
+        expired: true,
         canConfirm: false,
       });
       return false;

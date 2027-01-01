@@ -404,7 +404,7 @@ test("a missing or mismatched Stripe order remains recoverable and cannot grant 
 });
 
 test("an Elements bundle checkout waits for a delayed payment and closes a failed one", async (t) => {
-  const f = await paymentFixture(t);
+  const f = await paymentFixture(t, { useIntegrationDatabase: true });
   const checkout = await f.source.bundleCheckout(f.offerId, { ...f.input, uiMode: "elements" });
   assert.ok("uiMode" in checkout);
   assert.equal(checkout.uiMode, "elements");
@@ -415,7 +415,10 @@ test("an Elements bundle checkout waits for a delayed payment and closes a faile
   assert.equal((await f.order()).status, "pending");
   const guest = { guestCustomerId: (await f.order()).customer_id };
   const retry = () => f.source.bundleCheckout(f.offerId, { ...f.input, uiMode: "elements" }, undefined, guest);
+  await assert.rejects(retry(), { code: "bundle_checkout_pending" });
+  session.payment_status = "paid";
   await assert.rejects(retry(), { code: "bundle_checkout_complete" });
+  session.payment_status = "unpaid";
   // A status response captured before the worker recorded the PaymentIntent
   // must not erase the newer binding.
   session.status = "open";
@@ -762,14 +765,14 @@ test("bounded workers restart checkout snapshots after old or incompatible check
   await run(1);
   const slot = "merchant.one-time";
   for (const changed of [
-    { version: 2 },
+    { version: 3 },
     { target: "one_time:cs_different" },
     { revision: -1 },
     { identity: "previous provider account" },
   ]) {
     const checkpoint = await f.db("worker_continuations").where({ slot }).first();
     const state = unseal<Record<string, unknown>>(checkpoint.payload, f.config.secret);
-    assert.equal(state.version, 3);
+    assert.equal(state.version, 4);
     assert.equal(state.phase, "customer");
     await f.db("worker_continuations").where({ slot }).update({
       payload: seal({ ...state, ...changed }, f.config.secret),

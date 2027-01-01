@@ -28,6 +28,7 @@ import {
   effectiveLicenses,
   installationExempt,
   productActivationKind,
+  type BillingGrantSummary,
 } from "./licensing.ts";
 import { stripeConfigured } from "./config.ts";
 import { requireTenantCapacity } from "./publication-policy.ts";
@@ -98,6 +99,7 @@ function sellerLicense(license: SellerLicense, planName: string | undefined) {
     internal_note: license.internal_note,
     issued_at: license.issued_at,
     revoked: !!license.revoked || !!license.refund_revoked,
+    manual_revoked: !!license.revoked,
     refund_revoked: license.refund_revoked,
     suspended: !!license.suspended,
     product_name: license.product_name,
@@ -268,7 +270,14 @@ export async function sellerRoutes(
     const products = await db("products").where({ tenant_id: tenant.id });
     const now = Date.now();
     const rows = await sellerLicenses(db, tenant.id);
-    const licenses = (await effectiveLicenses(rows, db, tenant.id, now)).map(({ license }) => license);
+    const effective = await effectiveLicenses(rows, db, tenant.id, now);
+    const priceByLicense = new Map<string, string>();
+    const billingByLicense = new Map<string, BillingGrantSummary>();
+    const licenses = effective.map(({ license, priceId, billingGrant }) => {
+      if (priceId) priceByLicense.set(license.id, priceId);
+      if (billingGrant) billingByLicense.set(license.id, billingGrant);
+      return license;
+    });
     const planRows = await db<Plan>("plans").where({ tenant_id: tenant.id });
     const plans = Map.groupBy(planRows, (plan) => plan.product_id);
     const planNames = new Map(planRows.map((plan) => [plan.id, plan.name]));
@@ -315,7 +324,13 @@ export async function sellerRoutes(
         tenant,
         now,
         config.exemptSuffixes,
-        { products, plans: planRows, effectiveLicenses: licenses },
+        {
+          products,
+          plans: planRows,
+          effectiveLicenses: licenses,
+          priceByLicense,
+          billingByLicense,
+        },
       ),
       sandbox:
         (await new PublisherSandboxes(db, config).describe(tenant.id)) ?? null,

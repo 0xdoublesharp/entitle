@@ -30,14 +30,15 @@ export async function portabilityRoutes(
   async function authorize(req: FastifyRequest, stepUp = false) {
     const services = options.context(req);
     const mutation = req.method !== "GET";
+    const apiKey = req.headers.authorization !== undefined;
     await options.auth.tenant(
       req,
       services.tenant.slug,
       mutation,
       true,
-      "data:export",
+      apiKey ? "data:export" : undefined,
     );
-    if (!mutation && req.headers.authorization === undefined) {
+    if (!mutation && !apiKey) {
       const { csrfToken } = await options.auth.seller(req, false);
       const supplied = req.headers["x-csrf-token"];
       check(
@@ -47,9 +48,9 @@ export async function portabilityRoutes(
         "CSRF token is missing or invalid.",
       );
     }
-    if (stepUp && req.headers.authorization === undefined)
+    if (stepUp && !apiKey)
       await options.accounts.requireStepUp(req, "tenant_transfer");
-    return services;
+    return { ...services, apiKey };
   }
   api.get(
     "/exports",
@@ -65,7 +66,7 @@ export async function portabilityRoutes(
       .object({ passphrase: z.string().min(12).max(1024) })
       .strict()
       .parse(req.body);
-    const { tenant, portability } = await authorize(req, true);
+    const { tenant, portability, apiKey } = await authorize(req, true);
     reply.header("cache-control", "no-store");
     handlerOwnsSocketTimeout(req, reply, api.server.timeout);
     const controller = new AbortController();
@@ -91,6 +92,7 @@ export async function portabilityRoutes(
         tenant.id,
         input.passphrase,
         controller.signal,
+        { allowSigningKey: !apiKey },
       );
       return exported;
     } catch (error) {
@@ -106,12 +108,14 @@ export async function portabilityRoutes(
           .object({ tenant: tenantSlug, id })
           .strict()
           .parse(req.params),
-        { tenant, portability } = await authorize(req);
+        { tenant, portability, apiKey } = await authorize(req);
       reply
         .header("cache-control", "no-store")
         .type("application/octet-stream");
       return reply.send(
-        await portability.openExport(tenant.id, params.id, "manifest"),
+        await portability.openExport(tenant.id, params.id, "manifest", {
+          allowSigningKey: !apiKey,
+        }),
       );
     },
   );
@@ -123,13 +127,15 @@ export async function portabilityRoutes(
           .object({ tenant: tenantSlug, id, blobId: id })
           .strict()
           .parse(req.params),
-        { tenant, portability } = await authorize(req);
+        { tenant, portability, apiKey } = await authorize(req);
       handlerOwnsSocketTimeout(req, reply, api.server.timeout);
       reply
         .header("cache-control", "no-store")
         .type("application/octet-stream");
       return reply.send(
-        await portability.openExport(tenant.id, params.id, params.blobId),
+        await portability.openExport(tenant.id, params.id, params.blobId, {
+          allowSigningKey: !apiKey,
+        }),
       );
     },
   );
