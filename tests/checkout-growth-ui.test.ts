@@ -1250,7 +1250,7 @@ test("URL affiliate parameters prefer affiliate over ref and fall back cleanly w
     ["ref=producthunt", "affiliate_code_not_found", "Not found", 404],
     ["ref=OTHERPROD", "affiliate_code_product_mismatch", "Wrong product", 409],
     ["ref=EXPIREDLINK", "invalid_promotion_code", "Expired promo", 400],
-    ["ref=FREELINK", "zero_amount_promotion", "Zero total promo", 400],
+    ["ref=FREELINK", "zero_amount_promotion", "Zero total promo", 409],
   ] as const) {
     app?.unmount();
     const checkouts = await mountBuyer(query, [], true, {
@@ -1277,6 +1277,63 @@ test("URL affiliate parameters prefer affiliate over ref and fall back cleanly w
   assert.equal(preferred.length, 1);
   assert.equal((preferred[0] as Record<string, unknown>).affiliateCode, "PARTNER1");
   assert.ok(dom.document.querySelector("#stripe-payment"));
+
+  // When ?affiliate= is unknown, fall back to ?ref= before dropping attribution.
+  app?.unmount();
+  const dualFallback = await mountBuyer("affiliate=UNKNOWN&ref=PARTNER2", [], true, {
+    offers: [],
+    checkout: (body) =>
+      body.affiliateCode === "UNKNOWN"
+        ? Response.json({ error: { code: "affiliate_code_not_found", message: "Not found" } }, { status: 404 })
+        : undefined,
+  });
+  await input("#checkout-email", "buyer@example.test");
+  await submit(".checkout-form");
+  await flush();
+  assert.equal(dualFallback.length, 2);
+  assert.equal((dualFallback[0] as Record<string, unknown>).affiliateCode, "UNKNOWN");
+  assert.equal((dualFallback[1] as Record<string, unknown>).affiliateCode, "PARTNER2");
+  assert.ok(dom.document.querySelector("#stripe-payment"));
+  assert.equal(dom.document.querySelector(".error-banner"), null);
+
+  // Bundle checkout forwards affiliate codes and falls back cleanly on unknown codes without colliding requestId.
+  const bundleOffer = {
+    id: "offer-aff",
+    slug: "starter-bundle",
+    name: "Starter Bundle",
+    description: "Two plugins",
+    revision: "rev-1",
+    unitAmount: 19900,
+    currency: "usd",
+    mode: "all",
+    count: 2,
+    products: [
+      { id: "p-other", name: "Other product", siteAllowance: 1 },
+      { id: "p-plugin", name: "Publisher plugin", siteAllowance: 1 },
+    ],
+    groups: [{ name: "Included", productIds: ["p-other", "p-plugin"], min: 2, max: 2 }],
+  };
+  app?.unmount();
+  const bundleCheckouts = await mountBuyer("affiliate=BADCODE&ref=BUNDLE20", [], true, {
+    offers: [bundleOffer],
+    standaloneProducts: [],
+    checkout: (body) =>
+      body.affiliateCode === "BADCODE"
+        ? Response.json({ error: { code: "affiliate_code_not_found", message: "Not found" } }, { status: 404 })
+        : undefined,
+  });
+  await input("#bundle-checkout-email", "buyer@example.test");
+  await submit(".bundle-checkout-form");
+  await flush();
+  assert.equal(bundleCheckouts.length, 2);
+  assert.equal((bundleCheckouts[0] as Record<string, unknown>).affiliateCode, "BADCODE");
+  assert.equal((bundleCheckouts[1] as Record<string, unknown>).affiliateCode, "BUNDLE20");
+  assert.notEqual(
+    (bundleCheckouts[0] as Record<string, unknown>).requestId,
+    (bundleCheckouts[1] as Record<string, unknown>).requestId,
+  );
+  assert.ok(dom.document.querySelector("#stripe-payment"));
+  assert.equal(dom.document.querySelector(".error-banner"), null);
 
   app?.unmount();
   const invalidTypedPromo = await mountBuyer("affiliate=PARTNER1&promo=BADPROMO", [], true, {

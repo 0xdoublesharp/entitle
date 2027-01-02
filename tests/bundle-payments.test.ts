@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import type Stripe from "stripe";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.ts";
+import { Affiliates } from "../src/affiliates.ts";
 import { Billing, type BillingEvent } from "../src/billing.ts";
 import { getPublishedBundleOffer } from "../src/bundle-offers.ts";
 import type { BundleOrder } from "../src/bundle-orders.ts";
@@ -191,7 +192,12 @@ async function paymentFixture(
           const session: Session = {
             id, mode: "payment", status: "open", payment_status: "unpaid", payment_intent: null,
             customer: String(params.customer), currency: "usd", livemode: false,
-            metadata: { bundle_order_id: String(params.metadata?.bundle_order_id) },
+            metadata: {
+              ...Object.fromEntries(
+                Object.entries(params.metadata ?? {}).map(([k, v]) => [k, String(v)]),
+              ),
+              bundle_order_id: String(params.metadata?.bundle_order_id),
+            },
             client_reference_id: params.client_reference_id!,
             url: "https://checkout.stripe.test/bundle", amount_total: 2500,
             client_secret: "cs_bundle_secret",
@@ -229,8 +235,8 @@ async function paymentFixture(
     stripeFactory: () => source,
   });
   const order = async () => (await db<BundleOrder>("bundle_orders").where({ tenant_id: tenant.id }).first())!;
-  const checkout = async () => buyerApp.inject({
-    method: "POST", url: `/api/v1/tenants/${tenant.slug}/bundle-offers/${offerId}/checkout`, payload: input,
+  const checkout = async (overrides: Record<string, unknown> = {}) => buyerApp.inject({
+    method: "POST", url: `/api/v1/tenants/${tenant.slug}/bundle-offers/${offerId}/checkout`, payload: { ...input, ...overrides },
   });
   const settle = (session: Session) => {
     session.status = "complete";
@@ -892,4 +898,73 @@ test("the worker follows all charge and dispute pages before settling a bundle",
   await f.billing.enqueueReconcile([target]);
   await run();
   assert.deepEqual((await f.db("licenses")).map((license) => license.suspended), [1, 1]);
+});
+
+test("bundle checkout attributes active affiliate codes, reconciles commissions across disputes, and rejects mismatched codes before persisting orders", async (t) => {
+  const f = await paymentFixture(t);
+  await f.db("products").insert({
+    tenant_id: f.tenant.id,
+    id: "p_unrelated",
+    slug: "unrelated",
+    name: "Unrelated Product",
+  });
+  const affiliates = new Affiliates(f.db, f.tenant.id);
+  const partner = await affiliates.createAffiliate({
+    name: "Bundle Partner",
+    email: "bundle-partner@example.test",
+    commissionType: "percent",
+    commissionValue: 2000,
+    holdDays: 0,
+  });
+  await affiliates.createCode({
+    affiliateId: partner.id,
+    code: "BUNDLE20",
+  });
+  await affiliates.createCode({
+    affiliateId: partner.id,
+    code: "OTHERONLY",
+    productId: "p_unrelated",
+  });
+
+  // Product-scoped code for a product outside the bundle fails before creating any order row.
+  const mismatch = await f.checkout({ affiliateCode: "OTHERONLY" });
+  assert.equal(mismatch.statusCode, 409);
+  assert.equal(mismatch.json().error.code, "affiliate_code_product_mismatch");
+  assert.equal((await f.db("bundle_orders")).length, 0);
+
+  // Retrying with the same requestId and a valid workspace-wide code succeeds and attaches metadata.
+  const ok = await f.checkout({ affiliateCode: "bundle20" });
+  assert.equal(ok.statusCode, 200);
+  const session = f.sessions.get("cs_bundle")!;
+  assert.equal(session.metadata?.affiliate_code, "BUNDLE20");
+
+  // Fulfilling the bundle accrues one commission with license_id: null and order_reference: paymentIntentId.
+  f.settle(session);
+  const target = "one_time:cs_bundle";
+  await f.billing.reconcile(target);
+  assert.equal((await f.order()).status, "fulfilled");
+  let commissions = await f.db("affiliate_commissions").where({ tenant_id: f.tenant.id });
+  assert.equal(commissions.length, 1);
+  assert.equal(commissions[0].license_id, null);
+  assert.equal(commissions[0].order_reference, "pi_bundle");
+  assert.equal(Number(commissions[0].gross_minor), 2500);
+  assert.equal(Number(commissions[0].commission_minor), 500);
+  assert.equal(commissions[0].status, "approved");
+
+  // Open dispute reverses the bundle commission; winning restores it; full refund reverses permanently.
+  f.charge.disputed = true;
+  f.control.disputePage = () => stripeList([{ id: "dp_open", status: "needs_response" }]);
+  await f.billing.reconcile(target);
+  assert.equal((await f.db("affiliate_commissions").first()).status, "reversed");
+
+  f.control.disputePage = () => stripeList([{ id: "dp_open", status: "won" }]);
+  await f.billing.reconcile(target);
+  assert.equal((await f.db("affiliate_commissions").first()).status, "approved");
+
+  f.charge.disputed = false;
+  f.charge.amount_refunded = 2500;
+  await f.billing.reconcile(target);
+  commissions = await f.db("affiliate_commissions").where({ tenant_id: f.tenant.id });
+  assert.equal(commissions.length, 1);
+  assert.equal(commissions[0].status, "reversed");
 });

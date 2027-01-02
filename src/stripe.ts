@@ -624,8 +624,9 @@ export class StripeBilling implements BillingSource {
     authenticatedCustomerId?: string,
     uiMode: "hosted" | "elements" = "hosted",
     guest: GuestCheckout = {},
-    { promotionCode, affiliateCode, renewLicenseId, country, regionalQuote }: {
+    { promotionCode, affiliateCode, affiliateLinkedPromotion, renewLicenseId, country, regionalQuote }: {
       promotionCode?: string | undefined; affiliateCode?: string | undefined;
+      affiliateLinkedPromotion?: boolean | undefined;
       renewLicenseId?: string | undefined;
       country?: string | undefined; regionalQuote?: string | undefined;
     } = {},
@@ -686,41 +687,69 @@ export class StripeBilling implements BillingSource {
     if (regional) validateQuote(quote(readPolicy(tenant), plan, country));
     const hostedFee = this.config.deploymentMode === "hosted" ? this.config.hostedApplicationFeePercent : 0;
     const fixedFee = price.type === "one_time" && hostedFee > 0;
-    let feeBasis = regional?.unit_amount ?? price.unit_amount!;
+    const baseFeeBasis = regional?.unit_amount ?? price.unit_amount!;
+    let feeBasis = baseFeeBasis;
     const allowPromoCodes = !regional && tenant.allow_promotion_codes === 1;
     // Payment mode fixes fees at session creation and renewals reject $0
     // completions; collect codes in the storefront so discounts validate upfront.
-    let promotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
+    const defaultPromotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
       { allow_promotion_codes: allowPromoCodes && !fixedFee && !renewal };
+    let promotion: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts"> =
+      defaultPromotion;
+    let effectivePromotionCode = promotionCode;
+    let appliedAffiliateLinkedPromotion = false;
     if (promotionCode !== undefined) {
-      check(allowPromoCodes, 409, "promotions_disabled", "Promotion codes are disabled for this workspace.");
-      const { data } = await this.stripe.promotionCodes.list(
-        { code: promotionCode, active: true, limit: 1, expand: [
-          "data.promotion.coupon", "data.promotion.coupon.currency_options", "data.promotion.coupon.applies_to",
-        ] },
-        this.options(),
-      );
-      const promo = data.find((p) => p.active && p.code.toLowerCase() === promotionCode.toLowerCase());
-      const coupon = promo && promotionCoupon(promo);
-      check(promo && coupon?.valid === true, 400, "invalid_promotion_code", "Promotion code is invalid.");
-      const products = coupon.applies_to?.products;
-      check(!products?.length || products.includes(id(price.product)!), 400, "invalid_promotion_code",
-        "This promotion does not apply to this product.");
-      if (coupon.percent_off != null) {
-        feeBasis -= Math.round(feeBasis * coupon.percent_off / 100);
+      if (affiliateLinkedPromotion && !allowPromoCodes) {
+        effectivePromotionCode = undefined;
       } else {
-        const amount = coupon.currency === price.currency
-          ? coupon.amount_off : coupon.currency_options?.[price.currency]?.amount_off;
-        check(amount != null, 400, "invalid_promotion_code", "This promotion does not apply to this currency.");
-        feeBasis -= amount;
+        check(allowPromoCodes, 409, "promotions_disabled", "Promotion codes are disabled for this workspace.");
+        const { data } = await this.stripe.promotionCodes.list(
+          { code: promotionCode, active: true, limit: 1, expand: [
+            "data.promotion.coupon", "data.promotion.coupon.currency_options", "data.promotion.coupon.applies_to",
+          ] },
+          this.options(),
+        );
+        const promo = data.find((p) => p.active && p.code.toLowerCase() === promotionCode.toLowerCase());
+        const coupon = promo && promotionCoupon(promo);
+        const products = coupon?.applies_to?.products;
+        const productAllowed = !products?.length || products.includes(id(price.product)!);
+        const fixedOff = coupon && coupon.percent_off == null
+          ? (coupon.currency === price.currency
+              ? coupon.amount_off
+              : coupon.currency_options?.[price.currency]?.amount_off)
+          : undefined;
+        const candidateBasis =
+          coupon?.valid === true && productAllowed
+            ? coupon.percent_off != null
+              ? baseFeeBasis - Math.round(baseFeeBasis * coupon.percent_off / 100)
+              : fixedOff != null
+                ? baseFeeBasis - fixedOff
+                : null
+            : null;
+        if (affiliateLinkedPromotion) {
+          if (promo && candidateBasis != null && candidateBasis > 0) {
+            feeBasis = candidateBasis;
+            promotion = { discounts: [{ promotion_code: promo.id }] };
+            appliedAffiliateLinkedPromotion = true;
+          } else {
+            effectivePromotionCode = undefined;
+          }
+        } else {
+          check(promo && coupon?.valid === true, 400, "invalid_promotion_code", "Promotion code is invalid.");
+          check(productAllowed, 400, "invalid_promotion_code",
+            "This promotion does not apply to this product.");
+          check(candidateBasis != null, 400, "invalid_promotion_code",
+            "This promotion does not apply to this currency.");
+          check(
+            candidateBasis > 0,
+            409,
+            "zero_amount_promotion",
+            "Promotion codes must leave a positive amount due. Use complimentary licenses for free access.",
+          );
+          feeBasis = candidateBasis;
+          promotion = { discounts: [{ promotion_code: promo.id }] };
+        }
       }
-      check(
-        feeBasis > 0,
-        409,
-        "zero_amount_promotion",
-        "Promotion codes must leave a positive amount due. Use complimentary licenses for free access.",
-      );
-      promotion = { discounts: [{ promotion_code: promo.id }] };
     }
     if (regional && customer.stripe_id) {
       const previous = await this.stripe.customers.retrieve(customer.stripe_id, {}, this.options());
@@ -782,7 +811,7 @@ export class StripeBilling implements BillingSource {
       if (renewal) {
         const now = Date.now();
         const requestHash = hash(JSON.stringify([
-          plan.id, priceId, uiMode, promotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
+          plan.id, priceId, uiMode, effectivePromotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
         ]));
           const prior = await tx("renewal_checkouts")
             .where({ tenant_id: this.tenant.id, license_id: renewal.id })
@@ -857,7 +886,7 @@ export class StripeBilling implements BillingSource {
     try {
       if (renewal && renewalClaim) {
         const requestHash = hash(JSON.stringify([
-          plan.id, priceId, uiMode, promotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
+          plan.id, priceId, uiMode, effectivePromotionCode ?? null, normalizedAffiliate ?? null, regional?.revision ?? null,
         ]));
         if (renewalClaim.sessionId) {
           let existing = await this.stripe.checkout.sessions.retrieve(
@@ -938,15 +967,18 @@ export class StripeBilling implements BillingSource {
           await updateRenewalClaim({});
         }
       }
-      const subscriptionMetadata = renewalClaim
-        ? { ...metadata, renewal_attempt_id: renewalClaim.attemptId }
-        : metadata;
-      const createOptions = renewalClaim
-        ? { ...this.options(), idempotencyKey: `double-entitle-renewal-${this.tenant.id}-${renewalClaim.attemptId}` }
-        : this.options();
-      let session: Stripe.Checkout.Session;
-      try {
-        session = await this.stripe.checkout.sessions.create(
+      const createSession = (
+        promo: Pick<Stripe.Checkout.SessionCreateParams, "allow_promotion_codes" | "discounts">,
+        feeAmount: number,
+        claim: typeof renewalClaim,
+      ) => {
+        const subscriptionMetadata = claim
+          ? { ...metadata, renewal_attempt_id: claim.attemptId }
+          : metadata;
+        const createOptions = claim
+          ? { ...this.options(), idempotencyKey: `double-entitle-renewal-${this.tenant.id}-${claim.attemptId}` }
+          : this.options();
+        return this.stripe.checkout.sessions.create(
           {
             ...(price.type === "one_time"
               ? {
@@ -954,7 +986,7 @@ export class StripeBilling implements BillingSource {
                   metadata,
                   payment_intent_data: {
                     metadata,
-                    ...(fee > 0 ? { application_fee_amount: fee } : {}),
+                    ...(feeAmount > 0 ? { application_fee_amount: feeAmount } : {}),
                   },
                 }
               : {
@@ -965,7 +997,7 @@ export class StripeBilling implements BillingSource {
                   },
                 }),
             ...tax,
-            ...promotion,
+            ...promo,
             ...(regional ? {
               currency: regional.currency,
               adaptive_pricing: { enabled: false },
@@ -978,6 +1010,41 @@ export class StripeBilling implements BillingSource {
           },
           createOptions,
         );
+      };
+      let session: Stripe.Checkout.Session;
+      try {
+        try {
+          session = await createSession(promotion, fee, renewalClaim);
+        } catch (error) {
+          if (
+            !appliedAffiliateLinkedPromotion ||
+            !(error instanceof Stripe.errors.StripeInvalidRequestError)
+          ) {
+            throw error;
+          }
+          // Stripe rejected the affiliate's linked promotion (for example
+          // first_time_transaction or minimum_amount). Retry once without the
+          // discount so the buyer can pay and the affiliate keeps attribution.
+          if (renewal && renewalClaim) {
+            const refreshedAt = Date.now();
+            const fallbackHash = hash(JSON.stringify([
+              plan.id, priceId, uiMode, null, normalizedAffiliate ?? null, regional?.revision ?? null,
+            ]));
+            renewalClaim = {
+              attemptId: randomUUID(),
+              sessionId: null,
+              sameRequest: true,
+              updatedAt: refreshedAt,
+            };
+            await updateRenewalClaim({
+              request_hash: fallbackHash,
+              attempt_id: renewalClaim.attemptId,
+              updated_at: refreshedAt,
+            });
+          }
+          const baseFee = Math.round(baseFeeBasis * hostedFee / 100);
+          session = await createSession(defaultPromotion, baseFee, renewalClaim);
+        }
       } catch (error) {
         if (
           renewal &&
@@ -1409,7 +1476,27 @@ export class StripeBilling implements BillingSource {
           {},
           this.options(),
         );
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof Stripe.errors.StripeAuthenticationError ||
+          error instanceof Stripe.errors.StripePermissionError
+        ) {
+          throw error;
+        }
+        if (
+          !(
+            error instanceof Stripe.errors.StripeInvalidRequestError &&
+            error.statusCode === 404
+          )
+        ) {
+          console.warn("Skipping renewal checkout session lookup during reconcile", {
+            tenantId: this.tenant.id,
+            licenseId: row.license_id,
+            sessionId: row.stripe_session_id,
+            code: error instanceof Stripe.errors.StripeError ? error.code : undefined,
+            statusCode: error instanceof Stripe.errors.StripeError ? error.statusCode : undefined,
+          });
+        }
         continue;
       }
       const zeroCompleted =

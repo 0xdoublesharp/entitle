@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Knex } from "knex";
 import type Stripe from "stripe";
 import { z } from "zod";
+import { Affiliates } from "./affiliates.ts";
 import { getPublishedBundleOffer, validateBundleSelection } from "./bundle-offers.ts";
 import type { BillingSnapshot } from "./billing.ts";
 import { recordBusinessEvent } from "./business-events.ts";
@@ -27,6 +28,7 @@ export const bundleCheckoutInput = z.object({
   productIds: z.array(z.string().min(1).max(64)).min(1).max(50),
   email: z.email().max(254).transform((email) => email.toLowerCase()),
   uiMode: z.enum(["hosted", "elements"]).default("hosted"),
+  affiliateCode: z.string().trim().min(2).max(64).optional(),
 }).strict();
 export type BundleCheckoutInput = z.output<typeof bundleCheckoutInput>;
 
@@ -282,13 +284,23 @@ export async function openBundleCheckout(
   const tenantId = tenant.id;
   const accountId = checkoutAccount(source);
   const livemode = Number(config.stripeLiveMode === true);
-  const requestHash = hash(JSON.stringify([offerId, input.revision, input.uiMode, input.productIds.toSorted()]));
+  const requestedAffiliate = input.affiliateCode?.trim().toUpperCase() || undefined;
+  const requestHash = hash(JSON.stringify([
+    offerId, input.revision, input.uiMode, input.productIds.toSorted(),
+    ...(requestedAffiliate ? [requestedAffiliate] : []),
+  ]));
   // Validation and provider I/O happen before a new pending order is admitted.
   // A retry of an older order only uses its already-reviewed terms.
   let params: Partial<Stripe.Checkout.SessionCreateParams> | undefined;
   if (!(await findBundleOrder(db, tenantId, input.email, input.requestId))) {
     const offer = await getPublishedBundleOffer(db, tenantId, offerId);
-    validateBundleSelection(offer, input.revision, input.productIds);
+    const chosen = validateBundleSelection(offer, input.revision, input.productIds);
+    if (requestedAffiliate) {
+      await new Affiliates(db, tenantId).resolveCodeForProducts(
+        requestedAffiliate,
+        chosen.map((product) => product.id),
+      );
+    }
     const price = await source.stripe.prices.retrieve(offer.stripePriceId, {}, source.options());
     check(
       price.id === offer.stripePriceId &&
@@ -336,12 +348,22 @@ export async function openBundleCheckout(
     check(params, 409, "bundle_checkout_pending", "The earlier checkout changed. Retry shortly.");
     const offer = await getPublishedBundleOffer(tx, tenantId, offerId);
     const chosen = validateBundleSelection(offer, input.revision, input.productIds);
+    const normalizedAffiliate = requestedAffiliate
+      ? (await new Affiliates(db, tenantId).resolveCodeForProducts(
+          requestedAffiliate,
+          chosen.map((product) => product.id),
+          tx,
+        )).code.code
+      : undefined;
     await requireTenantCapacity(tx, tenantId, {
       deploymentMode: config.deploymentMode,
       graceDays: config.graceDays,
     });
     const id = randomUUID();
-    const metadata = { bundle_order_id: id };
+    const metadata = {
+      bundle_order_id: id,
+      ...(normalizedAffiliate ? { affiliate_code: normalizedAffiliate } : {}),
+    };
     const fee = config.deploymentMode === "hosted"
       ? Math.round(offer.unitAmount * config.hostedApplicationFeePercent / 100) : 0;
     const session: Stripe.Checkout.SessionCreateParams = {
@@ -606,6 +628,21 @@ export async function reconcileBundlePayment(
     else if (!refund)
       await issueBundleLicenses(tx, licensing, purchasePolicy, order, snapshot.suspended);
     status = refund ? "refunded" : "fulfilled";
+    const itemQuery = tx<BundleItem>("bundle_order_items")
+      .where({ tenant_id: tenantId, order_id: order.id })
+      .select<{ product_id: string }[]>("product_id");
+    const itemRows = turn ? await turn.rows<{ product_id: string }>(itemQuery) : await itemQuery;
+    await new Affiliates(tx, tenantId, licensing.now).reconcileBillingCommissions(tx, {
+      affiliateCode: snapshot.affiliateCode,
+      licenseId: null,
+      customerId: order.customer_id,
+      productIds: itemRows.map((item) => item.product_id),
+      invoices: snapshot.invoices,
+      grantPaidAt: new Map(
+        invoice.paidAt != null ? [[invoice.invoiceId, invoice.paidAt]] : [],
+      ),
+      unsettledInvoiceIds: snapshot.unsettledInvoiceIds,
+    });
   } else if (status === "pending") {
     if (evidence.sessionStatus === "expired") status = "expired";
     if (evidence.failed) status = "failed";
