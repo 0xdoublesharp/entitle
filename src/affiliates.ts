@@ -394,6 +394,23 @@ export class Affiliates {
     return resolved;
   }
 
+  async resolveCodeForProducts(
+    rawCode: string,
+    productIds: readonly string[],
+    tx: Tx = this.db,
+  ) {
+    const resolved = await this.findActiveCode(tx, rawCode);
+    if (resolved.code.product_id !== null) {
+      check(
+        productIds.includes(resolved.code.product_id),
+        409,
+        "affiliate_code_product_mismatch",
+        "Affiliate code is not valid for this product.",
+      );
+    }
+    return resolved;
+  }
+
   async trackClick(rawCode: string) {
     const { code, affiliate } = await this.findActiveCode(this.db, rawCode);
     await this.db("affiliate_codes")
@@ -456,9 +473,10 @@ export class Affiliates {
     tx: Tx,
     input: {
       affiliateCode?: string | undefined;
-      licenseId: string;
+      licenseId: string | null;
       customerId: string;
-      productId: string;
+      productId?: string | undefined;
+      productIds?: readonly string[] | undefined;
       invoices?: readonly {
         invoiceId: string;
         currency: string;
@@ -526,19 +544,24 @@ export class Affiliates {
         const code = await tx<AffiliateCodeRow>("affiliate_codes")
           .where({ tenant_id: this.tenantId, code: rawCode, active: 1 })
           .first();
-        const affiliate =
-          code && (code.product_id === null || code.product_id === input.productId)
-            ? await tx<AffiliateRow>("affiliates")
-                .where({
-                  tenant_id: this.tenantId,
-                  id: code.affiliate_id,
-                  status: "active",
-                })
-                .first()
-            : undefined;
+        const productMatches =
+          code !== undefined &&
+          (code.product_id === null ||
+            (input.productIds !== undefined
+              ? input.productIds.includes(code.product_id)
+              : code.product_id === input.productId));
+        const affiliate = productMatches
+          ? await tx<AffiliateRow>("affiliates")
+              .where({
+                tenant_id: this.tenantId,
+                id: code.affiliate_id,
+                status: "active",
+              })
+              .first()
+          : undefined;
         if (code && affiliate) {
           let hasLicenseCommission = false;
-          if (!affiliate.recurring) {
+          if (!affiliate.recurring && input.licenseId !== null) {
             const existingForLicense = await tx<AffiliateCommissionRow>("affiliate_commissions")
               .where({
                 tenant_id: this.tenantId,

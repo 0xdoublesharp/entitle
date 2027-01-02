@@ -1787,3 +1787,237 @@ test("documented full-refund policy revokes the whole upgraded license and canno
   assert.equal(license.refund_revoked, 1);
   assert.equal(licenses.entitled(license), false);
 });
+
+test("affiliate-linked promotions drop invalid, zero-total, and Stripe-restricted discounts while keeping attribution", async (t) => {
+  await db("tenants").where({ id: "primary" }).update({
+    allow_promotion_codes: 1,
+    stripe_account_id: "acct_primary",
+    stripe_status: "connected",
+  });
+  const affiliates = new Affiliates(db, "primary");
+  const partner = await affiliates.createAffiliate({
+    name: "Partner",
+    email: "partner-promo@example.test",
+    commissionType: "percent",
+    commissionValue: 20,
+    holdDays: 0,
+  });
+  await affiliates.createCode({
+    affiliateId: partner.id,
+    code: "LINKED20",
+    promotionCode: "PROMO_LINKED",
+  });
+  const tenant = await db("tenants").where({ id: "primary" }).first();
+  const affConfig = loadConfig({
+    DATA_DIR: root,
+    DEPLOYMENT_MODE: "hosted",
+    APP_SECRET: secret,
+    OPERATOR_TOKEN: "review-operator-token".repeat(3),
+    STRIPE_SECRET_KEY: "sk_test_affiliate_promo",
+    STRIPE_WEBHOOK_SECRET: "whsec_affiliate_promo",
+    HOSTED_APPLICATION_FEE_PERCENT: "10",
+  });
+  const source = new StripeBilling(db, affConfig, tenant);
+  t.mock.method(source.stripe.customers, "create", async () => ({ id: "cus_aff_promo" }));
+  t.mock.method(source.stripe.prices, "retrieve", async () => ({
+    id: "price",
+    active: true,
+    type: "one_time",
+    currency: "usd",
+    unit_amount: 10000,
+    product: "prod_1",
+  }));
+
+  // 1. Upfront 100%-off linked promotion is dropped while preserving affiliate_code and full hosted fee.
+  let promoListResult: unknown[] = [
+    {
+      id: "promo_100",
+      code: "PROMO_LINKED",
+      active: true,
+      promotion: { coupon: { id: "coup_100", valid: true, percent_off: 100 } },
+    },
+  ];
+  t.mock.method(source.stripe.promotionCodes, "list", async () => ({ data: promoListResult }));
+  const createdSessions: { params: Record<string, unknown>; idempotencyKey: string | undefined }[] = [];
+  let failDiscountedOnce = false;
+  t.mock.method(
+    source.stripe.checkout.sessions,
+    "create",
+    async (params: Record<string, unknown>, opts?: { idempotencyKey?: string }) => {
+      createdSessions.push({ params, idempotencyKey: opts?.idempotencyKey });
+      if (failDiscountedOnce && "discounts" in params) {
+        failDiscountedOnce = false;
+        throw new Stripe.errors.StripeInvalidRequestError({
+          type: "invalid_request_error",
+          message: "This promotion code is restricted to first-time transactions.",
+          statusCode: 400,
+        });
+      }
+      return { id: `cs_aff_${createdSessions.length}`, url: `https://checkout.stripe.test/cs_aff_${createdSessions.length}` };
+    },
+  );
+
+  await source.checkout(plan, "buyer-zero@example.test", undefined, "hosted", {}, {
+    promotionCode: "PROMO_LINKED",
+    affiliateCode: "LINKED20",
+    affiliateLinkedPromotion: true,
+  });
+  assert.equal(createdSessions.length, 1);
+  assert.equal("discounts" in createdSessions[0]!.params, false);
+  assert.equal((createdSessions[0]!.params.metadata as Record<string, string>).affiliate_code, "LINKED20");
+  assert.equal(
+    (createdSessions[0]!.params.payment_intent_data as { application_fee_amount?: number }).application_fee_amount,
+    1000,
+  );
+
+  // Explicit buyer-typed 100%-off code still rejects with 409 zero_amount_promotion.
+  await assert.rejects(
+    source.checkout(plan, "buyer-explicit@example.test", undefined, "hosted", {}, {
+      promotionCode: "PROMO_LINKED",
+      affiliateLinkedPromotion: false,
+    }),
+    { status: 409, code: "zero_amount_promotion" },
+  );
+
+  // 2. Stripe-side promo restriction during sessions.create retries once without discounts,
+  //    rotates renewal attempt_id/idempotencyKey cleanly, recomputes full fee, and keeps attribution.
+  promoListResult = [
+    {
+      id: "promo_20",
+      code: "PROMO_LINKED",
+      active: true,
+      promotion: { coupon: { id: "coup_20", valid: true, percent_off: 20 } },
+    },
+  ];
+  const buyer = await db("customers").where({ email: "buyer-zero@example.test" }).first();
+  const renewId = randomUUID();
+  await db("licenses").insert({
+    tenant_id: "primary",
+    id: renewId,
+    customer_id: buyer.id,
+    product_id: "product",
+    plan_id: "plan",
+    site_allowance: 1,
+    subscription_id: null,
+    one_time_payment_id: null,
+    paid_through: 0,
+    billing_status: "complimentary",
+    provenance: "complimentary",
+    key_hash: hash("DE-RENEW-AFF"),
+    revoked: 0,
+    refund_revoked: 0,
+    suspended: 0,
+    lock_version: 0,
+  });
+  failDiscountedOnce = true;
+  createdSessions.length = 0;
+  await source.checkout(plan, buyer.email, buyer.id, "hosted", {}, {
+    promotionCode: "PROMO_LINKED",
+    affiliateCode: "LINKED20",
+    affiliateLinkedPromotion: true,
+    renewLicenseId: renewId,
+  });
+  assert.equal(createdSessions.length, 2);
+  assert.deepEqual(createdSessions[0]!.params.discounts, [{ promotion_code: "promo_20" }]);
+  assert.equal("discounts" in createdSessions[1]!.params, false);
+  assert.notEqual(createdSessions[0]!.idempotencyKey, createdSessions[1]!.idempotencyKey);
+  assert.equal((createdSessions[1]!.params.metadata as Record<string, string>).affiliate_code, "LINKED20");
+  assert.equal(
+    (createdSessions[1]!.params.payment_intent_data as { application_fee_amount?: number }).application_fee_amount,
+    1000,
+  );
+  const savedRenewal = await db("renewal_checkouts")
+    .where({ tenant_id: "primary", license_id: renewId })
+    .first();
+  assert.equal(savedRenewal.stripe_session_id, "cs_aff_2");
+});
+
+test("subscriptionIds rethrows Stripe auth errors while logging and skipping single-row lookup failures", async (t) => {
+  const tenant = await db("tenants").where({ id: "primary" }).first();
+  const subIdsConfig = loadConfig({
+    DATA_DIR: root,
+    DEPLOYMENT_MODE: "standalone",
+    APP_SECRET: secret,
+    OPERATOR_TOKEN: "review-operator-token".repeat(3),
+    STRIPE_SECRET_KEY: "sk_test_sub_ids_err",
+    STRIPE_WEBHOOK_SECRET: "whsec_sub_ids_err",
+  });
+  const source = new StripeBilling(db, subIdsConfig, tenant);
+  const customerId = randomUUID();
+  const licenseId = randomUUID();
+  await db("customers").insert({
+    tenant_id: "primary",
+    id: customerId,
+    email: "subids@example.test",
+    stripe_id: "cus_subids",
+  });
+  await db("licenses").insert({
+    tenant_id: "primary",
+    id: licenseId,
+    customer_id: customerId,
+    product_id: "product",
+    plan_id: "plan",
+    site_allowance: 1,
+    subscription_id: null,
+    one_time_payment_id: null,
+    paid_through: 0,
+    billing_status: "complimentary",
+    provenance: "complimentary",
+    key_hash: hash("DE-SUBIDS-ERR"),
+    revoked: 0,
+    refund_revoked: 0,
+    suspended: 0,
+    lock_version: 0,
+  });
+  await db("renewal_checkouts").insert({
+    tenant_id: "primary",
+    license_id: licenseId,
+    request_hash: hash("err-row"),
+    attempt_id: randomUUID(),
+    stripe_session_id: "cs_err_row",
+    lease_owner: null,
+    lease_until: 0,
+    updated_at: Date.now(),
+  });
+  t.mock.method(source.stripe.subscriptions, "list", async function* () {
+    yield { id: "sub_ok" };
+  });
+
+  let retrievalError: Error = new Stripe.errors.StripeAuthenticationError({
+    type: "api_error",
+    message: "Invalid API Key",
+    statusCode: 401,
+  });
+  t.mock.method(source.stripe.checkout.sessions, "retrieve", async () => {
+    throw retrievalError;
+  });
+  const warns: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args);
+  });
+
+  await assert.rejects(source.subscriptionIds(), Stripe.errors.StripeAuthenticationError);
+
+  retrievalError = new Stripe.errors.StripePermissionError({
+    type: "api_error",
+    message: "Permission denied",
+    statusCode: 403,
+  });
+  await assert.rejects(source.subscriptionIds(), Stripe.errors.StripePermissionError);
+
+  retrievalError = new Stripe.errors.StripeInvalidRequestError({
+    type: "invalid_request_error",
+    message: "No such checkout session",
+    statusCode: 404,
+  });
+  assert.deepEqual(await source.subscriptionIds(), ["sub_ok"]);
+  assert.equal(warns.length, 0);
+
+  retrievalError = new Stripe.errors.StripeAPIError({
+    type: "api_error",
+    message: "Upstream error",
+    statusCode: 500,
+  });
+  assert.deepEqual(await source.subscriptionIds(), ["sub_ok"]);
+  assert.equal(warns.length, 1);
+});

@@ -261,7 +261,10 @@ Each published catalog offer includes `id`, `slug`, `name`, `description`,
 `revision`, `unitAmount` in minor units, `currency`, `mode`, `count`,
 eligible `products`, and resolved `groups`. Groups list `productIds` and
 inclusive `min` and `max` counts. Include the exact distinct product IDs
-being purchased for both `choose` and `all` offers.
+being purchased for both `choose` and `all` offers. Bundle checkout also
+accepts an optional `affiliateCode` (workspace-wide or scoped to one of the
+selected products) and attributes settled payments and dispute/refund updates
+to that affiliate.
 
 Send the displayed offer revision and a buyer-generated UUID for `requestId`.
 Retry an uncertain request or `409 bundle_checkout_pending` with the same ID

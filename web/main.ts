@@ -54,6 +54,7 @@ type CheckoutPurchase = {
   body: Record<string, unknown>;
   email: string;
   terms: string;
+  affiliateCodes?: string[];
   bundle?: { name: string; products: string[]; attemptKey: string };
 };
 
@@ -248,10 +249,13 @@ export function mountCustomerApp(
           : selectedBundleProducts.value.filter((item) => item !== id);
       };
       const prefilledPromotionCode = query.get("promo")?.trim() ?? "";
-      const affiliateCode =
-        [query.get("affiliate"), query.get("ref")]
-          .map((value) => value?.trim() ?? "")
-          .find((value) => /^[A-Za-z0-9_-]{2,64}$/.test(value)) ?? "";
+      const affiliateCandidates = [
+        ...new Set(
+          [query.get("affiliate"), query.get("ref")]
+            .map((value) => value?.trim() ?? "")
+            .filter((value) => /^[A-Za-z0-9_-]{2,64}$/.test(value)),
+        ),
+      ];
       const promotionCode = ref(prefilledPromotionCode);
       const renewLicenseId = ref("");
       let requestedRenewal = query.get("renew");
@@ -529,35 +533,55 @@ export function mountCustomerApp(
           let result: ElementsCheckout | { url: string };
           try {
             const body = { ...purchase.body };
-            if (purchase.bundle) {
-              const { attemptKey } = purchase.bundle;
-              const requestId = bundleAttempts.get(attemptKey) ?? crypto.randomUUID();
-              bundleAttempts.set(attemptKey, requestId);
-              body.requestId = requestId;
-            }
+            const candidates = purchase.affiliateCodes?.length
+              ? [...purchase.affiliateCodes]
+              : [];
             const send = () =>
               api.post<ElementsCheckout | { url: string }>(
                 purchase.path,
                 body,
                 false,
               );
-            try {
-              result = await send();
-            } catch (failure) {
-              const dropAffiliate =
-                Boolean(body.affiliateCode) &&
-                failure instanceof ApiError &&
-                (failure.code === "affiliate_code_not_found" ||
-                  failure.code === "affiliate_code_product_mismatch" ||
-                  (!body.promotionCode &&
-                    (failure.code === "invalid_promotion_code" ||
-                      failure.code === "zero_amount_promotion")));
-              if (!dropAffiliate || revision !== checkoutRevision) throw failure;
-              delete body.affiliateCode;
-              result = await send();
+            while (true) {
+              if (candidates.length > 0) body.affiliateCode = candidates[0];
+              else delete body.affiliateCode;
+              let attemptKey = purchase.bundle?.attemptKey;
+              if (purchase.bundle) {
+                attemptKey = JSON.stringify([
+                  purchase.bundle.attemptKey,
+                  body.affiliateCode ?? null,
+                ]);
+                const requestId =
+                  bundleAttempts.get(attemptKey) ?? crypto.randomUUID();
+                bundleAttempts.set(attemptKey, requestId);
+                body.requestId = requestId;
+              }
+              try {
+                result = await send();
+                if (purchase.bundle && attemptKey) {
+                  purchaseInReview.value = {
+                    ...purchase,
+                    bundle: { ...purchase.bundle, attemptKey },
+                  };
+                }
+                break;
+              } catch (failure) {
+                const canFallback =
+                  Boolean(body.affiliateCode) &&
+                  failure instanceof ApiError &&
+                  (failure.code === "affiliate_code_not_found" ||
+                    failure.code === "affiliate_code_product_mismatch" ||
+                    (!body.promotionCode &&
+                      (failure.code === "invalid_promotion_code" ||
+                        failure.code === "zero_amount_promotion")));
+                if (!canFallback || revision !== checkoutRevision) throw failure;
+                if (attemptKey) bundleAttempts.delete(attemptKey);
+                candidates.shift();
+              }
             }
           } catch (failure) {
             if (revision !== checkoutRevision) return;
+            const activeBundle = purchaseInReview.value?.bundle ?? purchase.bundle;
             closeCheckout();
             if (failure instanceof ApiError) {
               if (
@@ -568,11 +592,18 @@ export function mountCustomerApp(
               ) {
                 await fetchCatalog();
               } else if (
-                purchase.bundle &&
+                activeBundle &&
                 (failure.code === "bundle_checkout_expired" ||
                   failure.code === "bundle_checkout_complete")
               ) {
-                bundleAttempts.delete(purchase.bundle.attemptKey);
+                const candidateKeys = purchase.affiliateCodes?.length
+                  ? [...purchase.affiliateCodes, null]
+                  : [null];
+                for (const code of candidateKeys)
+                  bundleAttempts.delete(
+                    JSON.stringify([purchase.bundle!.attemptKey, code]),
+                  );
+                bundleAttempts.delete(activeBundle.attemptKey);
                 if (failure.code === "bundle_checkout_complete" && account.value)
                   await fetchAccount();
               }
@@ -614,13 +645,15 @@ export function mountCustomerApp(
             plan.billing_interval === "lifetime"
               ? renewal
               : `${renewal} Manage or cancel your subscription from your account billing page.`,
+          ...(affiliateCandidates.length
+            ? { affiliateCodes: affiliateCandidates }
+            : {}),
           body: {
             planId: plan.id,
             ...(useRegional.value ? { regionalQuote: plan.regional!.revision } : {}),
             email: address,
             uiMode: "elements",
             ...(promo && !useRegional.value ? { promotionCode: promo } : {}),
-            ...(affiliateCode ? { affiliateCode } : {}),
             ...(renewingLicense.value
               ? { renewLicenseId: renewLicenseId.value }
               : {}),
@@ -654,6 +687,9 @@ export function mountCustomerApp(
           path: `/bundle-offers/${encodeURIComponent(offer.id)}/checkout`,
           email: address,
           terms: "One payment for lifetime access to the selected products.",
+          ...(affiliateCandidates.length
+            ? { affiliateCodes: affiliateCandidates }
+            : {}),
           bundle: {
             name: offer.name,
             products: selected.map(({ name }) => name),

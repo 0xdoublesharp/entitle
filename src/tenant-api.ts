@@ -177,6 +177,7 @@ export async function buyerRoutes(
     );
     let promotionCode = input.promotionCode;
     let affiliateCode: string | undefined;
+    let affiliateLinkedPromotion = false;
     if (input.affiliateCode) {
       const resolved = await new Affiliates(db, tenant.id).resolveCode(
         input.affiliateCode,
@@ -189,6 +190,7 @@ export async function buyerRoutes(
         tenant.allow_promotion_codes === 1
       ) {
         promotionCode = resolved.code.promotion_code;
+        affiliateLinkedPromotion = true;
       }
     }
     const { customerId, guest } = await checkoutIdentity(auth, req, reply);
@@ -199,7 +201,8 @@ export async function buyerRoutes(
       input.uiMode,
       guest,
       {
-        promotionCode, affiliateCode, renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote,
+        promotionCode, affiliateCode, affiliateLinkedPromotion,
+        renewLicenseId: input.renewLicenseId, regionalQuote: input.regionalQuote,
         country: input.regionalQuote && readPolicy(tenant).enabled ? await countries.lookup(req) : undefined,
       },
     );
